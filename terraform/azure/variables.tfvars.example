@@ -1,0 +1,8 @@
+location         = "spaincentral"
+project_name     = "medcloud"
+aks_node_count   = 1
+aks_vm_size      = "Standard_B2s"
+pg_sku_name      = "B_Standard_B1ms"
+db_admin_user    = "pgadmin"
+db_password      = "ChangeMe_MedCloud2026!"
+state_passphrase = "ChangeMe_MedCloud2026!"

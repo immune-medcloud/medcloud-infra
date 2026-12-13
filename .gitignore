@@ -1,0 +1,27 @@
+# Local bootstrap & Terraform variables (never commit secrets)
+scripts/bootstrap.env
+*.env
+!*.env.example
+*.tfvars
+!*.tfvars.example
+
+# OpenTofu / Terraform state and cache
+**/.terraform/*
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+crash.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# Temporary OIDC policy files
+*trust-policy*.json
+*fed-cred*.json
+
+# OS & Editor files
+.DS_Store
+.idea/
+.vscode/
+*.swp
