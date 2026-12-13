@@ -18,7 +18,7 @@ permissions:
   contents: read
 
 env:
-  TF_WORKING_DIR: opentofu/azure
+  TF_WORKING_DIR: terraform/azure
   ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
   ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
   ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
