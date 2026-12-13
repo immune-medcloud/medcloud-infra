@@ -1,0 +1,98 @@
+name: "Azure Primary Infrastructure (OpenTofu)"
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "OpenTofu action to execute"
+        required: true
+        default: "apply"
+        type: choice
+        options:
+          - plan
+          - apply
+          - destroy
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  TF_WORKING_DIR: opentofu/azure
+  ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+  ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+  ARM_USE_OIDC: "true"
+  TF_VAR_location: ${{ vars.AZURE_LOCATION }}
+  TF_VAR_db_password: ${{ secrets.DB_PASSWORD }}
+  TF_VAR_state_passphrase: ${{ secrets.DB_PASSWORD }}
+
+jobs:
+  opentofu-azure:
+    name: ${{ inputs.action }}
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ env.TF_WORKING_DIR }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Setup OpenTofu
+        uses: opentofu/setup-opentofu@v2
+        with:
+          tofu_version: 1.13.11
+          tofu_wrapper: false
+
+      - name: OpenTofu Format & Init
+        run: |
+          tofu fmt -check -recursive
+          tofu init \
+            -backend-config="resource_group_name=${{ vars.AZURE_TFSTATE_RG }}" \
+            -backend-config="storage_account_name=${{ vars.AZURE_TFSTATE_SA }}" \
+            -backend-config="container_name=${{ vars.AZURE_TFSTATE_CONTAINER }}" \
+            -backend-config="key=azure-primary.tfstate"
+
+      - name: OpenTofu Validate
+        run: tofu validate
+
+      - name: OpenTofu Plan
+        if: inputs.action == 'plan'
+        run: |
+          tofu plan -no-color -out=tfplan
+          {
+            echo "### OpenTofu Plan Summary (Azure Primary)"
+            echo "Encrypted plan generated successfully for \`${{ vars.AZURE_LOCATION }}\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: OpenTofu Apply
+        if: inputs.action == 'apply'
+        run: |
+          tofu apply -auto-approve -no-color
+          {
+            echo "### Azure Primary Outputs"
+            echo "- **AKS Cluster:** \`$(tofu output -raw aks_cluster_name)\`"
+            echo "- **PostgreSQL FQDN:** \`$(tofu output -raw postgres_fqdn)\`"
+            echo "- **Database / User:** \`$(tofu output -raw postgres_db_name)\` / \`$(tofu output -raw postgres_admin_user)\`"
+            echo ""
+            echo "\`\`\`bash"
+            echo "$(tofu output -raw aks_get_credentials_command)"
+            echo "\`\`\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: OpenTofu Destroy
+        if: inputs.action == 'destroy'
+        run: |
+          tofu destroy -auto-approve -no-color
+          {
+            echo "### Azure Primary Destroyed"
+            echo "All resources in \`rg-medcloud-azure-primary\` have been removed."
+          } >> "$GITHUB_STEP_SUMMARY"
