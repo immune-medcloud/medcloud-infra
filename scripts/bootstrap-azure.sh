@@ -34,6 +34,8 @@ fi
 # shellcheck source=/dev/null
 source "$ENV_FILE"
 
+AZURE_ENV_NAME="${AZURE_ENV_NAME:-azure-primary}"
+
 if ! gh auth status &>/dev/null; then
   echo "ERROR: GitHub CLI is not authenticated. Run 'gh auth login' first."
   exit 1
@@ -47,7 +49,7 @@ fi
 # ------------------------------------------------------------------------------
 # 2. Inspect Current State & Build Execution Plan
 # ------------------------------------------------------------------------------
-echo "Inspecting Azure subscription and GitHub OIDC state..."
+echo "Inspecting Azure subscription and GitHub OIDC / Environment state..."
 
 AZ_SUB_ID=$(az account show --query id -o tsv)
 AZ_SUB_NAME=$(az account show --query name -o tsv)
@@ -57,6 +59,8 @@ AZ_USER=$(az account show --query user.name -o tsv)
 SUB_HASH=$(echo -n "$AZ_SUB_ID" | sha256sum | cut -c1-8)
 AZURE_TFSTATE_SA="stmedcloudtf${SUB_HASH}"
 GH_ORG_ID=$(gh api "orgs/${GH_ORG}" --jq '.id')
+GH_USER_LOGIN=$(gh api user --jq '.login')
+GH_USER_ID=$(gh api user --jq '.id')
 
 # Check Entra ID App, Service Principal & Subscription Role
 APP_ID=$(az ad app list --display-name "${AZURE_OIDC_APP_NAME}" --query "[0].appId" -o tsv)
@@ -88,40 +92,60 @@ else
   fi
 fi
 
-# Check Federated Credentials per Repository
-REPOS=("$INFRA_REPO" "$APP_REPO")
-declare -A REPO_IDS
-declare -A EXPECTED_SUBJS
+# Helper to inspect a federated credential
+declare -A FED_CRED_NAMES
+declare -A FED_CRED_SUBJS
 declare -A FED_CRED_ACTIONS
-declare -A PLAN_FED_CREDS
+declare -a FED_CRED_KEYS
+declare -a PLAN_FED_LINES
 
-for REPO in "${REPOS[@]}"; do
-  REPO_ID=$(gh api "repos/${GH_ORG}/${REPO}" --jq '.id')
-  REPO_IDS["$REPO"]="$REPO_ID"
-  CRED_NAME="gh-${REPO}-main"
-  SUBJ="repo:${GH_ORG}@${GH_ORG_ID}/${REPO}@${REPO_ID}:ref:refs/heads/main"
-  EXPECTED_SUBJS["$REPO"]="$SUBJ"
+check_fed_cred() {
+  local key="$1"
+  local cred_name="$2"
+  local expected_subj="$3"
+
+  FED_CRED_KEYS+=("$key")
+  FED_CRED_NAMES["$key"]="$cred_name"
+  FED_CRED_SUBJS["$key"]="$expected_subj"
 
   if [[ -z "$APP_ID" ]]; then
-    FED_CRED_ACTIONS["$REPO"]="CREATE"
-    PLAN_FED_CREDS["$REPO"]="[CREATE] ${CRED_NAME} -> ${SUBJ}"
+    FED_CRED_ACTIONS["$key"]="CREATE"
+    PLAN_FED_LINES+=("[CREATE] ${cred_name} -> ${expected_subj}")
   else
-    EXISTING_SUBJ=$(az ad app federated-credential show \
+    local existing_subj
+    existing_subj=$(az ad app federated-credential show \
       --id "$APP_ID" \
-      --federated-credential-id "$CRED_NAME" \
+      --federated-credential-id "$cred_name" \
       --query "subject" -o tsv 2>/dev/null || true)
-    if [[ -z "$EXISTING_SUBJ" ]]; then
-      FED_CRED_ACTIONS["$REPO"]="CREATE"
-      PLAN_FED_CREDS["$REPO"]="[CREATE] ${CRED_NAME} -> ${SUBJ}"
-    elif [[ "$EXISTING_SUBJ" != "$SUBJ" ]]; then
-      FED_CRED_ACTIONS["$REPO"]="UPDATE"
-      PLAN_FED_CREDS["$REPO"]="[UPDATE] ${CRED_NAME} (subject drift -> ${SUBJ})"
+    if [[ -z "$existing_subj" ]]; then
+      FED_CRED_ACTIONS["$key"]="CREATE"
+      PLAN_FED_LINES+=("[CREATE] ${cred_name} -> ${expected_subj}")
+    elif [[ "$existing_subj" != "$expected_subj" ]]; then
+      FED_CRED_ACTIONS["$key"]="UPDATE"
+      PLAN_FED_LINES+=("[UPDATE] ${cred_name} (subject drift -> ${expected_subj})")
     else
-      FED_CRED_ACTIONS["$REPO"]="SKIP"
-      PLAN_FED_CREDS["$REPO"]="[EXISTS] ${CRED_NAME} (subject matches)"
+      FED_CRED_ACTIONS["$key"]="SKIP"
+      PLAN_FED_LINES+=("[EXISTS] ${cred_name} (subject matches)")
     fi
   fi
+}
+
+REPOS=("$INFRA_REPO" "$APP_REPO")
+for REPO in "${REPOS[@]}"; do
+  REPO_ID=$(gh api "repos/${GH_ORG}/${REPO}" --jq '.id')
+  check_fed_cred "${REPO}-main" "gh-${REPO}-main" "repo:${GH_ORG}@${GH_ORG_ID}/${REPO}@${REPO_ID}:ref:refs/heads/main"
+  if [[ "$REPO" == "$INFRA_REPO" ]]; then
+    check_fed_cred "${REPO}-env" "gh-${REPO}-env-${AZURE_ENV_NAME}" "repo:${GH_ORG}@${GH_ORG_ID}/${REPO}@${REPO_ID}:environment:${AZURE_ENV_NAME}"
+  fi
 done
+
+# Check GitHub Environment for Approval Gate
+ENV_EXISTS=$(gh api "repos/${GH_ORG}/${INFRA_REPO}/environments/${AZURE_ENV_NAME}" --jq '.name' 2>/dev/null || true)
+if [[ -z "$ENV_EXISTS" ]]; then
+  PLAN_GH_ENV="[CREATE] GitHub Environment '${AZURE_ENV_NAME}' (reviewer: ${GH_USER_LOGIN}, self-approval: enabled)"
+else
+  PLAN_GH_ENV="[UPDATE] GitHub Environment '${AZURE_ENV_NAME}' (reviewer: ${GH_USER_LOGIN}, self-approval: enabled)"
+fi
 
 # Check Remote State Resource Group, Storage Account & Container
 RG_EXISTS=$(az group exists --name "${AZURE_TFSTATE_RG}")
@@ -163,7 +187,7 @@ fi
 # ------------------------------------------------------------------------------
 echo ""
 echo "=================================================================="
-echo " Azure OIDC & OpenTofu State Bootstrap — Execution Plan"
+echo " Azure OIDC, Approval Environment & State Bootstrap — Plan"
 echo "=================================================================="
 echo "  Signed-in User:    ${AZ_USER}"
 echo "  Subscription Name: ${AZ_SUB_NAME}"
@@ -176,9 +200,10 @@ echo " Planned Resource Actions:"
 echo "  • ${PLAN_APP}"
 echo "  • ${PLAN_SP}"
 echo "  • ${PLAN_ROLE}"
-for REPO in "${REPOS[@]}"; do
-  echo "  • ${PLAN_FED_CREDS[$REPO]}"
+for LINE in "${PLAN_FED_LINES[@]}"; do
+  echo "  • ${LINE}"
 done
+echo "  • ${PLAN_GH_ENV}"
 echo "  • ${PLAN_RG}"
 echo "  • ${PLAN_SA}"
 echo "  • ${PLAN_CONTAINER}"
@@ -213,10 +238,10 @@ if [[ -z "$ROLE_ID" ]]; then
     --scope "/subscriptions/${AZ_SUB_ID}" >/dev/null
 fi
 
-for REPO in "${REPOS[@]}"; do
-  CRED_NAME="gh-${REPO}-main"
-  SUBJ="${EXPECTED_SUBJS[$REPO]}"
-  ACTION="${FED_CRED_ACTIONS[$REPO]}"
+for KEY in "${FED_CRED_KEYS[@]}"; do
+  CRED_NAME="${FED_CRED_NAMES[$KEY]}"
+  SUBJ="${FED_CRED_SUBJS[$KEY]}"
+  ACTION="${FED_CRED_ACTIONS[$KEY]}"
   PAYLOAD="{
     \"name\": \"${CRED_NAME}\",
     \"issuer\": \"https://token.actions.githubusercontent.com\",
@@ -235,6 +260,20 @@ for REPO in "${REPOS[@]}"; do
       --parameters "$PAYLOAD" >/dev/null
   fi
 done
+
+echo "  → Configuring GitHub Environment '${AZURE_ENV_NAME}' with self-approval..."
+gh api --method PUT "repos/${GH_ORG}/${INFRA_REPO}/environments/${AZURE_ENV_NAME}" --input - >/dev/null <<EOF
+{
+  "wait_timer": 0,
+  "prevent_self_review": false,
+  "reviewers": [
+    {
+      "type": "User",
+      "id": ${GH_USER_ID}
+    }
+  ]
+}
+EOF
 
 if [[ "$RG_EXISTS" != "true" ]]; then
   echo "  → Creating Resource Group ${AZURE_TFSTATE_RG}..."
@@ -278,4 +317,4 @@ gh variable set AZURE_TFSTATE_RG --body "${AZURE_TFSTATE_RG}" --repo "${GH_ORG}/
 gh variable set AZURE_TFSTATE_SA --body "${AZURE_TFSTATE_SA}" --repo "${GH_ORG}/${INFRA_REPO}"
 gh variable set AZURE_TFSTATE_CONTAINER --body "${AZURE_TFSTATE_CONTAINER}" --repo "${GH_ORG}/${INFRA_REPO}"
 
-echo "✓ Azure OIDC and OpenTofu state backend are synced and ready."
+echo "✓ Azure OIDC, approval environment, and OpenTofu state backend are ready."

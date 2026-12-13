@@ -28,8 +28,9 @@ env:
   TF_VAR_state_passphrase: ${{ secrets.DB_PASSWORD }}
 
 jobs:
-  opentofu-azure:
-    name: ${{ inputs.action }}
+  plan:
+    name: "Plan (No Approval Required)"
+    if: inputs.action == 'plan' || inputs.action == 'apply'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -61,21 +62,49 @@ jobs:
             -backend-config="container_name=${{ vars.AZURE_TFSTATE_CONTAINER }}" \
             -backend-config="key=azure-primary.tfstate"
 
-      - name: OpenTofu Validate
-        run: tofu validate
-
-      - name: OpenTofu Plan
-        if: inputs.action == 'plan'
+      - name: OpenTofu Validate & Plan
         run: |
+          tofu validate
           tofu plan -no-color -out=tfplan
           {
             echo "### OpenTofu Plan Summary (Azure Primary)"
             echo "Encrypted plan generated successfully for \`${{ vars.AZURE_LOCATION }}\`."
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: OpenTofu Apply
-        if: inputs.action == 'apply'
+  apply:
+    name: "Apply (Requires Approval)"
+    needs: [plan]
+    if: inputs.action == 'apply'
+    environment: azure-primary
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ env.TF_WORKING_DIR }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Setup OpenTofu
+        uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version: 1.13.11
+          tofu_wrapper: false
+
+      - name: OpenTofu Init & Apply
         run: |
+          tofu init \
+            -backend-config="resource_group_name=${{ vars.AZURE_TFSTATE_RG }}" \
+            -backend-config="storage_account_name=${{ vars.AZURE_TFSTATE_SA }}" \
+            -backend-config="container_name=${{ vars.AZURE_TFSTATE_CONTAINER }}" \
+            -backend-config="key=azure-primary.tfstate"
           tofu apply -auto-approve -no-color
           {
             echo "### Azure Primary Outputs"
@@ -88,9 +117,39 @@ jobs:
             echo "\`\`\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: OpenTofu Destroy
-        if: inputs.action == 'destroy'
+  destroy:
+    name: "Destroy (Requires Approval)"
+    if: inputs.action == 'destroy'
+    environment: azure-primary
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ env.TF_WORKING_DIR }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Setup OpenTofu
+        uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version: 1.13.11
+          tofu_wrapper: false
+
+      - name: OpenTofu Init & Destroy
         run: |
+          tofu init \
+            -backend-config="resource_group_name=${{ vars.AZURE_TFSTATE_RG }}" \
+            -backend-config="storage_account_name=${{ vars.AZURE_TFSTATE_SA }}" \
+            -backend-config="container_name=${{ vars.AZURE_TFSTATE_CONTAINER }}" \
+            -backend-config="key=azure-primary.tfstate"
           tofu destroy -auto-approve -no-color
           {
             echo "### Azure Primary Destroyed"
