@@ -19,7 +19,11 @@ fi
 
 if ! command -v gh &>/dev/null; then
   echo "ERROR: GitHub CLI ('gh') is not installed."
-  echo "Install it via 'sudo dnf install -y gh' (or https://cli.github.com/) and run 'gh auth login'."
+  echo "Install it using one of the following methods, then run 'gh auth login':"
+  printf "  • %-18s %s\n" \
+    "Fedora / RHEL:"   "sudo dnf install -y gh" \
+    "Debian / Ubuntu:" "sudo apt-get update && sudo apt-get install -y gh" \
+    "macOS:"           "brew install gh"
   exit 1
 fi
 
@@ -41,8 +45,10 @@ if ! az account show &>/dev/null; then
 fi
 
 # ------------------------------------------------------------------------------
-# 2. Display Target Subscription & Confirm
+# 2. Inspect Current State & Build Execution Plan
 # ------------------------------------------------------------------------------
+echo "Inspecting Azure subscription and GitHub OIDC state..."
+
 AZ_SUB_ID=$(az account show --query id -o tsv)
 AZ_SUB_NAME=$(az account show --query name -o tsv)
 AZ_TENANT_ID=$(az account show --query tenantId -o tsv)
@@ -50,73 +56,193 @@ AZ_USER=$(az account show --query user.name -o tsv)
 
 SUB_HASH=$(echo -n "$AZ_SUB_ID" | sha256sum | cut -c1-8)
 AZURE_TFSTATE_SA="stmedcloudtf${SUB_HASH}"
+GH_ORG_ID=$(gh api "orgs/${GH_ORG}" --jq '.id')
 
+# Check Entra ID App, Service Principal & Subscription Role
+APP_ID=$(az ad app list --display-name "${AZURE_OIDC_APP_NAME}" --query "[0].appId" -o tsv)
+if [[ -z "$APP_ID" ]]; then
+  PLAN_APP="[CREATE] Entra ID App '${AZURE_OIDC_APP_NAME}'"
+  PLAN_SP="[CREATE] Service Principal for '${AZURE_OIDC_APP_NAME}'"
+  PLAN_ROLE="[CREATE] RBAC Role 'Contributor' on /subscriptions/${AZ_SUB_ID}"
+  SP_OBJ_ID=""
+  ROLE_ID=""
+else
+  PLAN_APP="[EXISTS] Entra ID App '${AZURE_OIDC_APP_NAME}' (${APP_ID})"
+  SP_OBJ_ID=$(az ad sp show --id "$APP_ID" --query id -o tsv 2>/dev/null || true)
+  if [[ -z "$SP_OBJ_ID" ]]; then
+    PLAN_SP="[CREATE] Service Principal for '${AZURE_OIDC_APP_NAME}'"
+    PLAN_ROLE="[CREATE] RBAC Role 'Contributor' on /subscriptions/${AZ_SUB_ID}"
+    ROLE_ID=""
+  else
+    PLAN_SP="[EXISTS] Service Principal (${SP_OBJ_ID})"
+    ROLE_ID=$(az role assignment list \
+      --assignee "$SP_OBJ_ID" \
+      --role "Contributor" \
+      --scope "/subscriptions/${AZ_SUB_ID}" \
+      --query "[0].id" -o tsv 2>/dev/null || true)
+    if [[ -z "$ROLE_ID" ]]; then
+      PLAN_ROLE="[CREATE] RBAC Role 'Contributor' on /subscriptions/${AZ_SUB_ID}"
+    else
+      PLAN_ROLE="[EXISTS] RBAC Role 'Contributor' on subscription"
+    fi
+  fi
+fi
+
+# Check Federated Credentials per Repository
+REPOS=("$INFRA_REPO" "$APP_REPO")
+declare -A REPO_IDS
+declare -A EXPECTED_SUBJS
+declare -A FED_CRED_ACTIONS
+declare -A PLAN_FED_CREDS
+
+for REPO in "${REPOS[@]}"; do
+  REPO_ID=$(gh api "repos/${GH_ORG}/${REPO}" --jq '.id')
+  REPO_IDS["$REPO"]="$REPO_ID"
+  CRED_NAME="gh-${REPO}-main"
+  SUBJ="repo:${GH_ORG}@${GH_ORG_ID}/${REPO}@${REPO_ID}:ref:refs/heads/main"
+  EXPECTED_SUBJS["$REPO"]="$SUBJ"
+
+  if [[ -z "$APP_ID" ]]; then
+    FED_CRED_ACTIONS["$REPO"]="CREATE"
+    PLAN_FED_CREDS["$REPO"]="[CREATE] ${CRED_NAME} -> ${SUBJ}"
+  else
+    EXISTING_SUBJ=$(az ad app federated-credential show \
+      --id "$APP_ID" \
+      --federated-credential-id "$CRED_NAME" \
+      --query "subject" -o tsv 2>/dev/null || true)
+    if [[ -z "$EXISTING_SUBJ" ]]; then
+      FED_CRED_ACTIONS["$REPO"]="CREATE"
+      PLAN_FED_CREDS["$REPO"]="[CREATE] ${CRED_NAME} -> ${SUBJ}"
+    elif [[ "$EXISTING_SUBJ" != "$SUBJ" ]]; then
+      FED_CRED_ACTIONS["$REPO"]="UPDATE"
+      PLAN_FED_CREDS["$REPO"]="[UPDATE] ${CRED_NAME} (subject drift -> ${SUBJ})"
+    else
+      FED_CRED_ACTIONS["$REPO"]="SKIP"
+      PLAN_FED_CREDS["$REPO"]="[EXISTS] ${CRED_NAME} (subject matches)"
+    fi
+  fi
+done
+
+# Check Remote State Resource Group, Storage Account & Container
+RG_EXISTS=$(az group exists --name "${AZURE_TFSTATE_RG}")
+if [[ "$RG_EXISTS" == "true" ]]; then
+  PLAN_RG="[EXISTS] Resource Group '${AZURE_TFSTATE_RG}'"
+else
+  PLAN_RG="[CREATE] Resource Group '${AZURE_TFSTATE_RG}' (${AZURE_LOCATION})"
+fi
+
+SA_EXISTS=$(az storage account show \
+  --name "${AZURE_TFSTATE_SA}" \
+  --resource-group "${AZURE_TFSTATE_RG}" \
+  --query "name" -o tsv 2>/dev/null || true)
+
+if [[ -z "$SA_EXISTS" ]]; then
+  PLAN_SA="[CREATE] Storage Account '${AZURE_TFSTATE_SA}' (Standard_LRS, TLS 1.2)"
+  PLAN_CONTAINER="[CREATE] Blob Container '${AZURE_TFSTATE_CONTAINER}'"
+  CONTAINER_EXISTS="false"
+else
+  PLAN_SA="[EXISTS] Storage Account '${AZURE_TFSTATE_SA}'"
+  SA_KEY=$(az storage account keys list \
+    --resource-group "${AZURE_TFSTATE_RG}" \
+    --account-name "${AZURE_TFSTATE_SA}" \
+    --query "[0].value" -o tsv 2>/dev/null || true)
+  CONTAINER_EXISTS=$(az storage container exists \
+    --name "${AZURE_TFSTATE_CONTAINER}" \
+    --account-name "${AZURE_TFSTATE_SA}" \
+    --account-key "${SA_KEY}" \
+    --query "exists" -o tsv 2>/dev/null || echo "false")
+  if [[ "$CONTAINER_EXISTS" == "true" ]]; then
+    PLAN_CONTAINER="[EXISTS] Blob Container '${AZURE_TFSTATE_CONTAINER}'"
+  else
+    PLAN_CONTAINER="[CREATE] Blob Container '${AZURE_TFSTATE_CONTAINER}'"
+  fi
+fi
+
+# ------------------------------------------------------------------------------
+# 3. Display Target Subscription & Execution Plan
+# ------------------------------------------------------------------------------
+echo ""
 echo "=================================================================="
-echo " Azure OIDC & OpenTofu State Bootstrap (Self-Contained Subscription)"
+echo " Azure OIDC & OpenTofu State Bootstrap — Execution Plan"
 echo "=================================================================="
 echo "  Signed-in User:    ${AZ_USER}"
 echo "  Subscription Name: ${AZ_SUB_NAME}"
 echo "  Subscription ID:   ${AZ_SUB_ID}"
 echo "  Tenant ID:         ${AZ_TENANT_ID}"
 echo "  Target Region:     ${AZURE_LOCATION}"
-echo "  State RG / SA:     ${AZURE_TFSTATE_RG} / ${AZURE_TFSTATE_SA}"
-echo "  GitHub Org/Repos:  ${GH_ORG} (${INFRA_REPO}, ${APP_REPO})"
+echo "  GitHub Org:        ${GH_ORG} (ID: ${GH_ORG_ID})"
+echo "------------------------------------------------------------------"
+echo " Planned Resource Actions:"
+echo "  • ${PLAN_APP}"
+echo "  • ${PLAN_SP}"
+echo "  • ${PLAN_ROLE}"
+for REPO in "${REPOS[@]}"; do
+  echo "  • ${PLAN_FED_CREDS[$REPO]}"
+done
+echo "  • ${PLAN_RG}"
+echo "  • ${PLAN_SA}"
+echo "  • ${PLAN_CONTAINER}"
+echo "  • [SYNC]   GitHub Actions variables & DB_PASSWORD secret (${INFRA_REPO}, ${APP_REPO})"
 echo "=================================================================="
 
-read -r -p "Proceed with bootstrapping in this Azure subscription? [y/N]: " CONFIRM
+read -r -p "Apply this plan? [y/N]: " CONFIRM
 if [[ ! "$CONFIRM" =~ ^[Yy]$ ]]; then
   echo "Aborted by user. Switch subscriptions with 'az account set --subscription <ID>' if needed."
   exit 0
 fi
 
 # ------------------------------------------------------------------------------
-# 3. Entra ID App Registration & Service Principal
+# 4. Execute Idempotent Provisioning
 # ------------------------------------------------------------------------------
-APP_ID=$(az ad app list --display-name "${AZURE_OIDC_APP_NAME}" --query "[0].appId" -o tsv)
 if [[ -z "$APP_ID" ]]; then
   echo "  → Creating Entra ID App: ${AZURE_OIDC_APP_NAME}..."
   APP_ID=$(az ad app create --display-name "${AZURE_OIDC_APP_NAME}" --query appId -o tsv)
-  az ad sp create --id "$APP_ID" >/dev/null
-  sleep 5
-  az role assignment create \
-    --assignee "$APP_ID" \
-    --role "Contributor" \
-    --scope "/subscriptions/${AZ_SUB_ID}" >/dev/null
-else
-  echo "  → Entra ID App already exists (${APP_ID})."
 fi
 
-# ------------------------------------------------------------------------------
-# 4. Federated Credentials (main branch + pull_request plans)
-# ------------------------------------------------------------------------------
-declare -A SUBJECT_TEMPLATES=(
-  ["main"]="ref:refs/heads/main"
-  ["pr"]="pull_request"
-)
+if [[ -z "$SP_OBJ_ID" ]]; then
+  echo "  → Creating Service Principal..."
+  SP_OBJ_ID=$(az ad sp create --id "$APP_ID" --query id -o tsv)
+fi
 
-for REPO in "$INFRA_REPO" "$APP_REPO"; do
-  for KEY in "${!SUBJECT_TEMPLATES[@]}"; do
-    CRED_NAME="gh-${REPO}-${KEY}"
-    SUBJ="repo:${GH_ORG}/${REPO}:${SUBJECT_TEMPLATES[$KEY]}"
-    if ! az ad app federated-credential show --id "$APP_ID" --federated-credential-id "$CRED_NAME" &>/dev/null; then
-      echo "  → Creating federated credential ${CRED_NAME} (${SUBJ})..."
-      az ad app federated-credential create --id "$APP_ID" --parameters "{
-        \"name\": \"${CRED_NAME}\",
-        \"issuer\": \"https://token.actions.githubusercontent.com\",
-        \"subject\": \"${SUBJ}\",
-        \"audiences\": [\"api://AzureADTokenExchange\"]
-      }" >/dev/null
-    fi
-  done
+if [[ -z "$ROLE_ID" ]]; then
+  echo "  → Assigning 'Contributor' role on subscription..."
+  az role assignment create \
+    --assignee-object-id "$SP_OBJ_ID" \
+    --assignee-principal-type "ServicePrincipal" \
+    --role "Contributor" \
+    --scope "/subscriptions/${AZ_SUB_ID}" >/dev/null
+fi
+
+for REPO in "${REPOS[@]}"; do
+  CRED_NAME="gh-${REPO}-main"
+  SUBJ="${EXPECTED_SUBJS[$REPO]}"
+  ACTION="${FED_CRED_ACTIONS[$REPO]}"
+  PAYLOAD="{
+    \"name\": \"${CRED_NAME}\",
+    \"issuer\": \"https://token.actions.githubusercontent.com\",
+    \"subject\": \"${SUBJ}\",
+    \"audiences\": [\"api://AzureADTokenExchange\"]
+  }"
+
+  if [[ "$ACTION" == "CREATE" ]]; then
+    echo "  → Creating federated credential ${CRED_NAME}..."
+    az ad app federated-credential create --id "$APP_ID" --parameters "$PAYLOAD" >/dev/null
+  elif [[ "$ACTION" == "UPDATE" ]]; then
+    echo "  → Updating federated credential ${CRED_NAME}..."
+    az ad app federated-credential update \
+      --id "$APP_ID" \
+      --federated-credential-id "$CRED_NAME" \
+      --parameters "$PAYLOAD" >/dev/null
+  fi
 done
 
-# ------------------------------------------------------------------------------
-# 5. Remote State Resource Group & Storage Account
-# ------------------------------------------------------------------------------
-echo "  → Ensuring OpenTofu state Storage Account exists..."
-az group create --name "${AZURE_TFSTATE_RG}" --location "${AZURE_LOCATION}" >/dev/null
+if [[ "$RG_EXISTS" != "true" ]]; then
+  echo "  → Creating Resource Group ${AZURE_TFSTATE_RG}..."
+  az group create --name "${AZURE_TFSTATE_RG}" --location "${AZURE_LOCATION}" >/dev/null
+fi
 
-if ! az storage account show --name "${AZURE_TFSTATE_SA}" --resource-group "${AZURE_TFSTATE_RG}" &>/dev/null; then
+if [[ -z "$SA_EXISTS" ]]; then
+  echo "  → Creating Storage Account ${AZURE_TFSTATE_SA}..."
   az storage account create \
     --name "${AZURE_TFSTATE_SA}" \
     --resource-group "${AZURE_TFSTATE_RG}" \
@@ -127,19 +253,20 @@ if ! az storage account show --name "${AZURE_TFSTATE_SA}" --resource-group "${AZ
     --allow-blob-public-access false >/dev/null
 fi
 
-az storage container create \
-  --name "${AZURE_TFSTATE_CONTAINER}" \
-  --account-name "${AZURE_TFSTATE_SA}" \
-  --auth-mode login >/dev/null 2>&1 || \
-az storage container create \
-  --name "${AZURE_TFSTATE_CONTAINER}" \
-  --account-name "${AZURE_TFSTATE_SA}" >/dev/null
+if [[ "$CONTAINER_EXISTS" != "true" ]]; then
+  echo "  → Creating Blob Container ${AZURE_TFSTATE_CONTAINER}..."
+  SA_KEY=$(az storage account keys list \
+    --resource-group "${AZURE_TFSTATE_RG}" \
+    --account-name "${AZURE_TFSTATE_SA}" \
+    --query "[0].value" -o tsv)
+  az storage container create \
+    --name "${AZURE_TFSTATE_CONTAINER}" \
+    --account-name "${AZURE_TFSTATE_SA}" \
+    --account-key "${SA_KEY}" >/dev/null
+fi
 
-# ------------------------------------------------------------------------------
-# 6. Inject GitHub Repository Variables & Secrets
-# ------------------------------------------------------------------------------
-echo "  → Injecting Azure variables and DB secret into GitHub repos..."
-for REPO in "$INFRA_REPO" "$APP_REPO"; do
+echo "  → Syncing GitHub repository variables and secrets..."
+for REPO in "${REPOS[@]}"; do
   gh variable set AZURE_CLIENT_ID --body "${APP_ID}" --repo "${GH_ORG}/${REPO}"
   gh variable set AZURE_TENANT_ID --body "${AZ_TENANT_ID}" --repo "${GH_ORG}/${REPO}"
   gh variable set AZURE_SUBSCRIPTION_ID --body "${AZ_SUB_ID}" --repo "${GH_ORG}/${REPO}"
@@ -151,4 +278,4 @@ gh variable set AZURE_TFSTATE_RG --body "${AZURE_TFSTATE_RG}" --repo "${GH_ORG}/
 gh variable set AZURE_TFSTATE_SA --body "${AZURE_TFSTATE_SA}" --repo "${GH_ORG}/${INFRA_REPO}"
 gh variable set AZURE_TFSTATE_CONTAINER --body "${AZURE_TFSTATE_CONTAINER}" --repo "${GH_ORG}/${INFRA_REPO}"
 
-echo "✓ Azure OIDC and OpenTofu state backend ready."
+echo "✓ Azure OIDC and OpenTofu state backend are synced and ready."
