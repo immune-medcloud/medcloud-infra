@@ -25,7 +25,7 @@ env:
   ARM_USE_OIDC: "true"
   TF_VAR_location: ${{ vars.AZURE_LOCATION }}
   TF_VAR_db_password: ${{ secrets.DB_PASSWORD }}
-  TF_VAR_state_passphrase: ${{ secrets.DB_PASSWORD }}
+  TF_VAR_state_passphrase: ${{ secrets.STATE_PASSPHRASE }}
 
 jobs:
   plan:
@@ -53,6 +53,15 @@ jobs:
           tofu_version: 1.13.11
           tofu_wrapper: false
 
+      - name: Verify state encryption secret
+        shell: bash
+        run: |
+          if [[ -z "${TF_VAR_state_passphrase:-}" || "${#TF_VAR_state_passphrase}" -lt 16 ]]; then
+            echo "ERROR: STATE_PASSPHRASE secret is missing or shorter than 16 characters." >&2
+            exit 1
+          fi
+          echo "OK: STATE_PASSPHRASE is configured and meets minimum length (>= 16 chars)."
+
       - name: OpenTofu Format & Init
         run: |
           tofu fmt -check -recursive
@@ -70,6 +79,10 @@ jobs:
             echo "### OpenTofu Plan Summary (Azure Primary)"
             echo "Encrypted plan generated successfully for \`${{ vars.AZURE_LOCATION }}\`."
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove local encrypted plan file
+        if: always()
+        run: rm -f tfplan
 
   apply:
     name: "Apply (Requires Approval)"
@@ -97,6 +110,15 @@ jobs:
         with:
           tofu_version: 1.13.11
           tofu_wrapper: false
+
+      - name: Verify state encryption secret
+        shell: bash
+        run: |
+          if [[ -z "${TF_VAR_state_passphrase:-}" || "${#TF_VAR_state_passphrase}" -lt 16 ]]; then
+            echo "ERROR: STATE_PASSPHRASE secret is missing or shorter than 16 characters." >&2
+            exit 1
+          fi
+          echo "OK: STATE_PASSPHRASE is configured and meets minimum length (>= 16 chars)."
 
       - name: OpenTofu Init & Apply
         run: |
@@ -142,6 +164,15 @@ jobs:
         with:
           tofu_version: 1.13.11
           tofu_wrapper: false
+
+      - name: Verify state encryption secret
+        shell: bash
+        run: |
+          if [[ -z "${TF_VAR_state_passphrase:-}" || "${#TF_VAR_state_passphrase}" -lt 16 ]]; then
+            echo "ERROR: STATE_PASSPHRASE secret is missing or shorter than 16 characters." >&2
+            exit 1
+          fi
+          echo "OK: STATE_PASSPHRASE is configured and meets minimum length (>= 16 chars)."
 
       - name: OpenTofu Init & Destroy
         run: |
