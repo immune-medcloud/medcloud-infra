@@ -46,6 +46,24 @@ if ! az account show &>/dev/null; then
   exit 1
 fi
 
+# Verify dedicated OpenTofu state encryption secret before running Azure checks
+EXISTING_SECRETS="$(gh secret list --repo "${GH_ORG}/${INFRA_REPO}" --json name --jq '.[].name')"
+if ! grep -qx "STATE_PASSPHRASE" <<< "${EXISTING_SECRETS}"; then
+  echo "ERROR: GitHub secret 'STATE_PASSPHRASE' is missing in ${GH_ORG}/${INFRA_REPO}." >&2
+  echo "Run ./scripts/bootstrap-state-passphrase.sh first." >&2
+  exit 1
+fi
+
+if [[ -n "${STATE_PASSPHRASE:-}" ]]; then
+  if [[ "${#STATE_PASSPHRASE}" -lt 16 ]]; then
+    echo "ERROR: Local STATE_PASSPHRASE in ${ENV_FILE} must be at least 16 characters (OpenTofu pbkdf2 requirement)." >&2
+    exit 1
+  fi
+  PLAN_PASSPHRASE="[EXISTS] GitHub Secret 'STATE_PASSPHRASE' (${INFRA_REPO}; local length OK:${#STATE_PASSPHRASE} chars)"
+else
+  PLAN_PASSPHRASE="[EXISTS] GitHub Secret 'STATE_PASSPHRASE' (${INFRA_REPO}; remote presence verified)"
+fi
+
 # ------------------------------------------------------------------------------
 # 2. Inspect Current State & Build Execution Plan
 # ------------------------------------------------------------------------------
@@ -110,7 +128,7 @@ check_fed_cred() {
 
   if [[ -z "$APP_ID" ]]; then
     FED_CRED_ACTIONS["$key"]="CREATE"
-    PLAN_FED_LINES+=("[CREATE] ${cred_name} -> ${expected_subj}")
+    PLAN_FED_LINES+=("[CREATE] ${cred_name} ->${expected_subj}")
   else
     local existing_subj
     existing_subj=$(az ad app federated-credential show \
@@ -119,10 +137,10 @@ check_fed_cred() {
       --query "subject" -o tsv 2>/dev/null || true)
     if [[ -z "$existing_subj" ]]; then
       FED_CRED_ACTIONS["$key"]="CREATE"
-      PLAN_FED_LINES+=("[CREATE] ${cred_name} -> ${expected_subj}")
+      PLAN_FED_LINES+=("[CREATE] ${cred_name} ->${expected_subj}")
     elif [[ "$existing_subj" != "$expected_subj" ]]; then
       FED_CRED_ACTIONS["$key"]="UPDATE"
-      PLAN_FED_LINES+=("[UPDATE] ${cred_name} (subject drift -> ${expected_subj})")
+      PLAN_FED_LINES+=("[UPDATE] ${cred_name} (subject drift ->${expected_subj})")
     else
       FED_CRED_ACTIONS["$key"]="SKIP"
       PLAN_FED_LINES+=("[EXISTS] ${cred_name} (subject matches)")
@@ -142,9 +160,9 @@ done
 # Check GitHub Environment for Approval Gate
 ENV_EXISTS=$(gh api "repos/${GH_ORG}/${INFRA_REPO}/environments/${AZURE_ENV_NAME}" --jq '.name' 2>/dev/null || true)
 if [[ -z "$ENV_EXISTS" ]]; then
-  PLAN_GH_ENV="[CREATE] GitHub Environment '${AZURE_ENV_NAME}' (reviewer: ${GH_USER_LOGIN}, self-approval: enabled)"
+  PLAN_GH_ENV="[CREATE] GitHub Environment '${AZURE_ENV_NAME}' (reviewer:${GH_USER_LOGIN}, self-approval: enabled)"
 else
-  PLAN_GH_ENV="[UPDATE] GitHub Environment '${AZURE_ENV_NAME}' (reviewer: ${GH_USER_LOGIN}, self-approval: enabled)"
+  PLAN_GH_ENV="[UPDATE] GitHub Environment '${AZURE_ENV_NAME}' (reviewer:${GH_USER_LOGIN}, self-approval: enabled)"
 fi
 
 # Check Remote State Resource Group, Storage Account & Container
@@ -194,7 +212,7 @@ echo "  Subscription Name: ${AZ_SUB_NAME}"
 echo "  Subscription ID:   ${AZ_SUB_ID}"
 echo "  Tenant ID:         ${AZ_TENANT_ID}"
 echo "  Target Region:     ${AZURE_LOCATION}"
-echo "  GitHub Org:        ${GH_ORG} (ID: ${GH_ORG_ID})"
+echo "  GitHub Org:        ${GH_ORG} (ID:${GH_ORG_ID})"
 echo "------------------------------------------------------------------"
 echo " Planned Resource Actions:"
 echo "  • ${PLAN_APP}"
@@ -207,7 +225,8 @@ echo "  • ${PLAN_GH_ENV}"
 echo "  • ${PLAN_RG}"
 echo "  • ${PLAN_SA}"
 echo "  • ${PLAN_CONTAINER}"
-echo "  • [SYNC]   GitHub Actions variables & DB_PASSWORD secret (${INFRA_REPO}, ${APP_REPO})"
+echo "  • ${PLAN_PASSPHRASE}"
+echo "  • [SYNC]   GitHub Actions variables & DB_PASSWORD secret (${INFRA_REPO},${APP_REPO})"
 echo "=================================================================="
 
 read -r -p "Apply this plan? [y/N]: " CONFIRM
@@ -310,11 +329,19 @@ for REPO in "${REPOS[@]}"; do
   gh variable set AZURE_TENANT_ID --body "${AZ_TENANT_ID}" --repo "${GH_ORG}/${REPO}"
   gh variable set AZURE_SUBSCRIPTION_ID --body "${AZ_SUB_ID}" --repo "${GH_ORG}/${REPO}"
   gh variable set AZURE_LOCATION --body "${AZURE_LOCATION}" --repo "${GH_ORG}/${REPO}"
-  gh secret set DB_PASSWORD --body "${DB_PASSWORD}" --repo "${GH_ORG}/${REPO}"
+  printf '%s' "${DB_PASSWORD}" | gh secret set DB_PASSWORD --repo "${GH_ORG}/${REPO}"
 done
 
 gh variable set AZURE_TFSTATE_RG --body "${AZURE_TFSTATE_RG}" --repo "${GH_ORG}/${INFRA_REPO}"
 gh variable set AZURE_TFSTATE_SA --body "${AZURE_TFSTATE_SA}" --repo "${GH_ORG}/${INFRA_REPO}"
 gh variable set AZURE_TFSTATE_CONTAINER --body "${AZURE_TFSTATE_CONTAINER}" --repo "${GH_ORG}/${INFRA_REPO}"
 
-echo "✓ Azure OIDC, approval environment, and OpenTofu state backend are ready."
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+  GREEN=$'\033[0;32m'
+  RESET=$'\033[0m'
+else
+  GREEN=''
+  RESET=''
+fi
+
+echo "${GREEN}✓${RESET} Azure OIDC, approval environment, and OpenTofu state backend are ready."
