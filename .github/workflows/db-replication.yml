@@ -155,8 +155,8 @@ jobs:
           RUNNER_IP="$(curl -fsS --max-time 10 https://checkip.amazonaws.com | tr -d '[:space:]')"
           az postgres flexible-server firewall-rule create \
             --resource-group "${AZURE_RG}" \
-            --name "${AZ_PG_NAME}" \
-            --rule-name "${FW_RULE_NAME}" \
+            --server-name "${AZ_PG_NAME}" \
+            --name "${FW_RULE_NAME}" \
             --start-ip-address "${RUNNER_IP}" \
             --end-ip-address "${RUNNER_IP}" >/dev/null
           echo "fw_created=true" >> "$GITHUB_OUTPUT"
@@ -331,6 +331,6 @@ jobs:
         run: |
           az postgres flexible-server firewall-rule delete \
             --resource-group "${AZURE_RG}" \
-            --name "${AZ_PG_NAME}" \
-            --rule-name "${FW_RULE_NAME}" \
+            --server-name "${AZ_PG_NAME}" \
+            --name "${FW_RULE_NAME}" \
             --yes >/dev/null || true
