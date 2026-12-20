@@ -90,10 +90,10 @@
 ```
 
 #### Excluded by Design (Do Not Add to Draw.io or FinOps Cost Sheets)
-* **No Azure Key Vault / No AWS Secrets Manager:** Database credentials are stored in native **Kubernetes Secrets** (`medcloud-db-secret`) injected via OIDC CI/CD pipelines.
-* **No External Identity Server (Keycloak):** To avoid running an extra stateful pod and database footprint inside a single-node cluster, authentication uses lightweight stateless JWT/session handling inside FastAPI.
-* **No Private Endpoints / No Private DNS Zones:** Cross-cloud PostgreSQL replication and pod connections use TLS (`sslmode=require`) over port `5432` restricted by firewall/security group rules.
-* **No AWS NAT Gateway:** EKS standby nodes run in public subnets with security groups, avoiding ~$32/month in fixed NAT Gateway charges.
+- **No Azure Key Vault / No AWS Secrets Manager:** Database credentials are stored in native **Kubernetes Secrets** (`medcloud-db-secret`) injected via OIDC CI/CD pipelines.
+- **No External Identity Server (Keycloak):** To avoid running an extra stateful pod and database footprint inside a single-node cluster, authentication uses lightweight stateless JWT/session handling inside FastAPI.
+- **No Private Endpoints / No Private DNS Zones:** Cross-cloud PostgreSQL replication and pod connections use TLS (`sslmode=require`) over port `5432` restricted by firewall/security group rules.
+- **No AWS NAT Gateway:** EKS standby nodes run in public subnets with security groups, avoiding ~$32/month in fixed NAT Gateway charges.
 
 ### Design Pillars
 
@@ -105,18 +105,18 @@
 
 ## Repository Structure
 
-| Path                                | Description                                                                                                                                                                                                       |
-|:------------------------------------|:------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `.github/workflows/azure-infra.yml` | Manual `workflow_dispatch` pipeline for Azure (`spaincentral`): un-gated `plan`, plus environment-gated (`azure-primary`) `apply` and `destroy`.                                                                  |
-| `.github/workflows/aws-infra.yml`   | Manual `workflow_dispatch` pipeline for AWS (`eu-south-2`): un-gated `plan`, environment-gated (`aws-standby`) `apply`/`destroy`, and automated PostgreSQL replication setup.                                     |
-| `.github/workflows/dr-failover.yml` | Triggered manually or via `repository_dispatch` (`azure-health-alert`): fences Azure primary, promotes AWS RDS (`ALTER SUBSCRIPTION ... DISABLE`), syncs ID sequences, scales EKS pods, and reports measured RTO. |
-| `scripts/bootstrap.env.example`     | Parameter template for local OIDC, environment approval gates, and remote state initialization.                                                                                                                   |
-| `scripts/bootstrap-azure.sh`        | Idempotently provisions Entra ID App/SP, numeric-ID OIDC federated credentials, `azure-primary` approval environment, Storage Account backend, and GitHub variables/secrets.                                      |
-| `scripts/bootstrap-aws.sh`          | Idempotently provisions AWS IAM OIDC provider, org-ID-scoped role, versioned S3 state bucket, and GitHub variables/secrets.                                                                                       |
-| `scripts/grant-repo-access.sh`      | Creates the `developers` GitHub team and grants Write (`push`) access across all organization repositories.                                                                                                       |
-| `terraform/azure/`                  | OpenTofu stack (`>= 1.13.0`, AES-GCM encrypted state) for Azure Resource Group, VNet, AKS, and PostgreSQL 16 Flexible Server (`wal_level = logical`).                                                             |
-| `terraform/aws/`                    | OpenTofu stack (`>= 1.13.0`, AES-GCM encrypted state) for AWS VPC, EKS (`t4g.small`), and RDS PostgreSQL 16 (`rds.logical_replication = 1`).                                                                      |
-| `docs/`                             | Architecture Decision Records (`docs/adr/`), DR operational runbook (`docs/runbooks/`), and Excalidraw architecture source.                                                                                       |
+| Path                                | Description                                                                                                                                                                                                              |
+|:------------------------------------|:-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `.github/workflows/azure-infra.yml` | Manual `workflow_dispatch` pipeline for Azure (`spaincentral`): un-gated `plan`, plus environment-gated (`azure-primary`) `apply` and `destroy`.                                                                         |
+| `.github/workflows/aws-infra.yml`   | Manual `workflow_dispatch` pipeline for AWS (`eu-south-2`): un-gated `plan`, environment-gated (`aws-standby`) `apply`/`destroy`, and automated PostgreSQL replication setup.                                            |
+| `.github/workflows/dr-failover.yml` | Triggered manually or via `repository_dispatch` (`azure-health-alert`): fences Azure primary, promotes AWS RDS (`ALTER SUBSCRIPTION ... DISABLE`), syncs ID sequences, scales EKS pods, and reports measured RTO.        |
+| `scripts/bootstrap.env.example`     | Parameter template for local OIDC, environment approval gates, and remote state initialization.                                                                                                                          |
+| `scripts/bootstrap-azure.sh`        | Idempotently provisions Entra ID App/SP, numeric-ID OIDC federated credentials, `azure-primary` approval environment, Storage Account backend, and GitHub variables/secrets.                                             |
+| `scripts/bootstrap-aws.sh`          | Idempotently activates opt-in AWS region (`eu-south-2` if disabled), provisions IAM OIDC provider, org/repo-ID-scoped role, `aws-standby` approval environment, versioned S3 state bucket, and GitHub variables/secrets. |
+| `scripts/grant-repo-access.sh`      | Creates the `developers` GitHub team and grants Write (`push`) access across all organization repositories.                                                                                                              |
+| `terraform/azure/`                  | OpenTofu stack (`>= 1.13.0`, AES-GCM encrypted state) for Azure Resource Group, VNet, AKS, and PostgreSQL 16 Flexible Server (`wal_level = logical`).                                                                    |
+| `terraform/aws/`                    | OpenTofu stack (`>= 1.13.0`, AES-GCM encrypted state) for AWS VPC, EKS (`t4g.small`), and RDS PostgreSQL 16 (`rds.logical_replication = 1`).                                                                             |
+| `docs/`                             | Architecture Decision Records (`docs/adr/`), DR operational runbook (`docs/runbooks/`), and Excalidraw architecture source.                                                                                              |
 
 ---
 
@@ -124,13 +124,27 @@
 
 ### 1. Bootstrap Cloud OIDC & Remote State (One-Time Setup)
 
-Copy the parameter template, set your shared database password (minimum 16 characters for AES-GCM state encryption), and run the idempotent bootstrap scripts locally:
+#### Prerequisites & CLI Authentication
+Before running the bootstrap scripts, authenticate locally with short-lived sessions rather than static access keys:
+- **GitHub CLI (`gh`):** `gh auth login`
+- **Azure CLI (`az`):** `az login`
+- **AWS CLI v2 (`aws`):**
+  - Interactive browser login (simplest, no IAM Identity Center/SSO setup required): `aws login` *(requires a recent AWS CLI v2 build; older distro-packaged builds such as Debian/Ubuntu `apt` typically do not include `login`)*
+  - IAM Identity Center (if configured): `aws sso login --profile <profile>`
+  - Static keys (fallback): `aws configure`
+- **Optional (`jq`):** Enables trust-policy drift diffing in `scripts/bootstrap-aws.sh`.
+
+> **AWS opt-in region note:** `eu-south-2` (Spain) is an opt-in AWS region. `scripts/bootstrap-aws.sh` queries the global STS/Account APIs in `us-east-1`, enables `eu-south-2` if it is disabled, and waits until it becomes ready (typically 1–5 minutes) before creating the S3 state bucket.
+
+#### Run Bootstrap Scripts
+Copy the parameter template, configure your target values (including `DB_PASSWORD`), ensure the dedicated OpenTofu AES-GCM encryption secret `STATE_PASSPHRASE` (minimum 16 characters) is created first, and run the idempotent bootstrap scripts locally:
 
 ```bash
 cp scripts/bootstrap.env.example scripts/bootstrap.env
 # Edit scripts/bootstrap.env with your target values
 
-chmod +x scripts/bootstrap-azure.sh scripts/bootstrap-aws.sh
+chmod +x scripts/bootstrap-state-passphrase.sh scripts/bootstrap-azure.sh scripts/bootstrap-aws.sh
+./scripts/bootstrap-state-passphrase.sh   # Required once if STATE_PASSPHRASE secret is not set yet
 ./scripts/bootstrap-azure.sh
 ./scripts/bootstrap-aws.sh
 ```
@@ -166,17 +180,25 @@ gh run watch
 ### 3. Retrieve Connection Outputs for `medcloud-app`
 
 After a successful `apply` run:
-1. Open the completed run in **Actions → Summary** to copy `postgres_fqdn` and `aks_cluster_name` (and confirm `AZURE_POSTGRES_FQDN` was saved to repository variables).
-2. Configure local `kubectl` access to the AKS cluster:
+1. Open the completed run in **Actions → Summary** to copy the cluster name and database endpoint (`postgres_fqdn` / `aks_cluster_name` for Azure; `rds_endpoint` / `eks_cluster_name` for AWS), and confirm `AZURE_POSTGRES_FQDN` is saved to repository variables before wiring replication.
+2. Configure local `kubectl` access:
 
 ```bash
+# Azure AKS (Primary)
 az aks get-credentials \
   --resource-group rg-medcloud-azure-primary \
   --name aks-medcloud-primary \
   --overwrite-existing
 
+# AWS EKS (Secondary) — requires an EKS Access Entry for your IAM user/role (see note below)
+aws eks update-kubeconfig \
+  --region eu-south-2 \
+  --name eks-medcloud-secondary
+
 kubectl get nodes
 ```
+
+> **AWS EKS cluster-admin access note:** `bootstrap_cluster_creator_admin_permissions = false` lets OpenTofu explicitly own the `aws_eks_access_entry` for the GitHub Actions OIDC role (avoiding `ResourceInUseException`), referencing `var.github_actions_role_arn` rather than `aws_caller_identity.current.arn` because OIDC returns an STS `assumed-role` session ARN that EKS rejects. By default, only the GitHub Actions role has `kubectl` cluster-admin access; account owners retain full AWS control-plane access to grant local `kubectl` access to an IAM user or role later via EKS Access Entries.
 
 ### 4. Cross-Cloud PostgreSQL Logical Replication
 

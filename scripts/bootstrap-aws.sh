@@ -15,7 +15,7 @@ ENV_FILE="${SCRIPT_DIR}/bootstrap.env"
 # ------------------------------------------------------------------------------
 if ! command -v aws &>/dev/null; then
   echo "ERROR: AWS CLI ('aws') is not installed."
-  echo "Install it using one of the following methods, then authenticate ('aws configure' or 'aws sso login'):"
+  echo "Install it using one of the following methods, then authenticate ('aws login', 'aws sso login', or 'aws configure'):"
   printf "  • %-18s %s\n" \
     "Fedora / RHEL:"   "sudo dnf install -y awscli2" \
     "Debian / Ubuntu:" "sudo apt-get update && sudo apt-get install -y awscli" \
@@ -56,7 +56,13 @@ fi
 
 # Query global STS endpoint in us-east-1 so auth check works even before an opt-in region is enabled
 if ! aws sts get-caller-identity --region us-east-1 &>/dev/null; then
-  echo "ERROR: No active AWS CLI credentials found. Run 'aws configure' or 'aws sso login' first."
+  cat >&2 <<'EOF'
+ERROR: No active AWS CLI credentials found. Authenticate first, then re-run:
+  • Interactive login (no SSO needed): aws login
+  • IAM Identity Center (if setup):    aws sso login --profile <profile>
+  • Static keys (fallback):            aws configure
+(Note: 'aws login' requires a recent AWS CLI v2 build.)
+EOF
   exit 1
 fi
 

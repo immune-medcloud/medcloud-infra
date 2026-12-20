@@ -1,0 +1,266 @@
+name: "AWS Secondary Infrastructure (OpenTofu)"
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "OpenTofu action to execute"
+        required: true
+        default: "plan"
+        type: choice
+        options:
+          - plan
+          - apply
+          - destroy
+      configure_replication:
+        description: "Wire PostgreSQL logical replication from Azure after apply (requires AZURE_POSTGRES_FQDN)"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: aws-infra
+  cancel-in-progress: false
+
+env:
+  TF_WORKING_DIR: terraform/aws
+  TF_VAR_aws_region: ${{ vars.AWS_REGION }}
+  TF_VAR_github_actions_role_arn: ${{ vars.AWS_ROLE_ARN }}
+  TF_VAR_db_password: ${{ secrets.DB_PASSWORD }}
+  TF_VAR_state_passphrase: ${{ secrets.STATE_PASSPHRASE }}
+
+jobs:
+  plan:
+    name: "Plan (No Approval Required)"
+    if: inputs.action == 'plan' || inputs.action == 'apply'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ env.TF_WORKING_DIR }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Setup OpenTofu
+        uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version: 1.13.11
+          tofu_wrapper: false
+
+      - name: Verify state encryption secret
+        shell: bash
+        run: |
+          if [[ -z "${TF_VAR_state_passphrase:-}" || "${#TF_VAR_state_passphrase}" -lt 16 ]]; then
+            echo "ERROR: STATE_PASSPHRASE secret is missing or shorter than 16 characters." >&2
+            exit 1
+          fi
+          echo "OK: STATE_PASSPHRASE is configured and meets minimum length (>= 16 chars)."
+
+      - name: OpenTofu Format & Init
+        run: |
+          tofu fmt -check -recursive
+          tofu init \
+            -backend-config="bucket=${{ vars.AWS_TFSTATE_BUCKET }}" \
+            -backend-config="key=aws-standby.tfstate" \
+            -backend-config="region=${{ vars.AWS_REGION }}"
+
+      - name: OpenTofu Validate & Plan
+        run: |
+          tofu validate
+          tofu plan -no-color -out=tfplan
+          {
+            echo "### OpenTofu Plan Summary (AWS Secondary)"
+            echo "Encrypted plan generated successfully for \`${{ vars.AWS_REGION }}\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove local encrypted plan file
+        if: always()
+        run: rm -f tfplan
+
+  apply:
+    name: "Apply (Requires Approval)"
+    needs: [plan]
+    if: inputs.action == 'apply'
+    environment: aws-standby
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ env.TF_WORKING_DIR }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Setup OpenTofu
+        uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version: 1.13.11
+          tofu_wrapper: false
+
+      - name: Verify state encryption secret
+        shell: bash
+        run: |
+          if [[ -z "${TF_VAR_state_passphrase:-}" || "${#TF_VAR_state_passphrase}" -lt 16 ]]; then
+            echo "ERROR: STATE_PASSPHRASE secret is missing or shorter than 16 characters." >&2
+            exit 1
+          fi
+          echo "OK: STATE_PASSPHRASE is configured and meets minimum length (>= 16 chars)."
+
+      - name: OpenTofu Init & Apply
+        run: |
+          tofu init \
+            -backend-config="bucket=${{ vars.AWS_TFSTATE_BUCKET }}" \
+            -backend-config="key=aws-standby.tfstate" \
+            -backend-config="region=${{ vars.AWS_REGION }}"
+          tofu apply -auto-approve -no-color
+          {
+            echo "### AWS Secondary Outputs"
+            echo "- **EKS Cluster:** \`$(tofu output -raw eks_cluster_name)\`"
+            echo "- **RDS Endpoint:** \`$(tofu output -raw rds_endpoint)\`"
+            echo "- **Database / User:** \`$(tofu output -raw postgres_db_name)\` / \`$(tofu output -raw postgres_admin_user)\`"
+            echo ""
+            echo "\`\`\`bash"
+            echo "$(tofu output -raw eks_update_kubeconfig_command)"
+            echo "\`\`\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Configure PostgreSQL Logical Replication (Azure -> AWS)
+        if: inputs.configure_replication && vars.AZURE_POSTGRES_FQDN != ''
+        shell: bash
+        env:
+          PGPASSWORD: ${{ secrets.DB_PASSWORD }}
+          AZURE_PG_HOST: ${{ vars.AZURE_POSTGRES_FQDN }}
+        run: |
+          if ! command -v psql >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client >/dev/null
+          fi
+
+          AWS_RDS_HOST="$(tofu output -raw rds_address)"
+          DB_NAME="$(tofu output -raw postgres_db_name)"
+          DB_USER="$(tofu output -raw postgres_admin_user)"
+
+          AZ_CONN="host=${AZURE_PG_HOST} port=5432 dbname=${DB_NAME} user=${DB_USER} sslmode=require"
+          AWS_CONN="host=${AWS_RDS_HOST} port=5432 dbname=${DB_NAME} user=${DB_USER} sslmode=require"
+
+          # Ensure schema and publication exist on Azure publisher (idempotent)
+          psql "$AZ_CONN" -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE TABLE IF NOT EXISTS appointments (
+            id SERIAL PRIMARY KEY,
+            patient_name VARCHAR(100) NOT NULL,
+            specialty VARCHAR(100) NOT NULL,
+            appointment_date VARCHAR(50) NOT NULL,
+            created_on_cloud VARCHAR(50) NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+          );
+
+          DO $$
+          BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = 'medcloud_pub') THEN
+              CREATE PUBLICATION medcloud_pub FOR TABLE appointments;
+            END IF;
+          END $$;
+          SQL
+
+          # Ensure identical schema exists on AWS RDS subscriber
+          psql "$AWS_CONN" -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE TABLE IF NOT EXISTS appointments (
+            id SERIAL PRIMARY KEY,
+            patient_name VARCHAR(100) NOT NULL,
+            specialty VARCHAR(100) NOT NULL,
+            appointment_date VARCHAR(50) NOT NULL,
+            created_on_cloud VARCHAR(50) NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+          );
+          SQL
+
+          # Escape backslashes and single quotes for libpq conninfo string
+          ESCAPED_PW="${PGPASSWORD//\\/\\\\}"
+          ESCAPED_PW="${ESCAPED_PW//\'/\\\'}"
+
+          SUB_EXISTS="$(psql "$AWS_CONN" -tAc "SELECT 1 FROM pg_subscription WHERE subname = 'medcloud_sub';")"
+          if [[ "${SUB_EXISTS}" != "1" ]]; then
+            psql "$AWS_CONN" -v ON_ERROR_STOP=1 <<SQL
+          CREATE SUBSCRIPTION medcloud_sub
+            CONNECTION \$conn\$host=${AZURE_PG_HOST} port=5432 dbname=${DB_NAME} user=${DB_USER} password='${ESCAPED_PW}' sslmode=require\$conn\$
+            PUBLICATION medcloud_pub;
+          SQL
+            echo "Created logical replication subscription medcloud_sub."
+          else
+            echo "Subscription medcloud_sub already exists — skipping."
+          fi
+
+      - name: Note skipped replication wiring
+        if: inputs.configure_replication && vars.AZURE_POSTGRES_FQDN == ''
+        run: |
+          echo "Skipping replication setup: repo variable AZURE_POSTGRES_FQDN is not set yet."
+          echo "### Replication Status" >> "$GITHUB_STEP_SUMMARY"
+          echo "Skipped because \`AZURE_POSTGRES_FQDN\` is not set yet." >> "$GITHUB_STEP_SUMMARY"
+
+  destroy:
+    name: "Destroy (Requires Approval)"
+    if: inputs.action == 'destroy'
+    environment: aws-standby
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ env.TF_WORKING_DIR }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Setup OpenTofu
+        uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version: 1.13.11
+          tofu_wrapper: false
+
+      - name: Verify state encryption secret
+        shell: bash
+        run: |
+          if [[ -z "${TF_VAR_state_passphrase:-}" || "${#TF_VAR_state_passphrase}" -lt 16 ]]; then
+            echo "ERROR: STATE_PASSPHRASE secret is missing or shorter than 16 characters." >&2
+            exit 1
+          fi
+          echo "OK: STATE_PASSPHRASE is configured and meets minimum length (>= 16 chars)."
+
+      - name: OpenTofu Init & Destroy
+        run: |
+          tofu init \
+            -backend-config="bucket=${{ vars.AWS_TFSTATE_BUCKET }}" \
+            -backend-config="key=aws-standby.tfstate" \
+            -backend-config="region=${{ vars.AWS_REGION }}"
+          tofu destroy -auto-approve -no-color
+          {
+            echo "### AWS Secondary Destroyed"
+            echo "All resources in \`eu-south-2\` standby stack have been removed."
+          } >> "$GITHUB_STEP_SUMMARY"
