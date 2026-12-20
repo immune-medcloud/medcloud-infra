@@ -10,6 +10,12 @@ variable "project_name" {
   default     = "medcloud"
 }
 
+variable "aks_kubernetes_version" {
+  description = "Kubernetes minor version for AKS (aligned with AWS EKS; minor alias selects latest GA patch)"
+  type        = string
+  default     = "1.37"
+}
+
 variable "aks_node_count" {
   description = "Worker node count in the AKS default node pool"
   type        = number
