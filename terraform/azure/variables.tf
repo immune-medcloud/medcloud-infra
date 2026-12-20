@@ -31,7 +31,7 @@ variable "aks_vm_size" {
 variable "pg_sku_name" {
   description = "SKU for Azure Database for PostgreSQL Flexible Server"
   type        = string
-  default     = "GP_Standard_D2s_v5"
+  default     = "GP_Standard_D2ds_v5"
 }
 
 variable "db_admin_user" {
