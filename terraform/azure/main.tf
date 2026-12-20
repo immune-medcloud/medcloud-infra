@@ -43,6 +43,10 @@ resource "azurerm_kubernetes_cluster" "aks" {
   sku_tier            = "Free"
   tags                = local.tags
 
+  depends_on = [
+    azurerm_postgresql_flexible_server.postgres
+  ]
+
   default_node_pool {
     name                 = "system"
     node_count           = var.aks_node_count
