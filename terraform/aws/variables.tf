@@ -18,7 +18,7 @@ variable "github_actions_role_arn" {
 variable "eks_cluster_version" {
   description = "Kubernetes version for EKS (keep on standard support to avoid $0.60/hr extended support)"
   type        = string
-  default     = "1.31"
+  default     = "1.37"
 }
 
 variable "eks_node_instance_type" {
