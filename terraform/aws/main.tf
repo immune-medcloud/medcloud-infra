@@ -178,7 +178,7 @@ resource "aws_db_subnet_group" "postgres" {
 }
 
 resource "aws_security_group" "postgres" {
-  name        = "sg-${var.project_name}-rds"
+  name        = "${var.project_name}-rds-sg"
   description = "Allow PostgreSQL TLS connections (Capstone trade-off; restrict CIDRs in production)"
   vpc_id      = aws_vpc.secondary.id
 
