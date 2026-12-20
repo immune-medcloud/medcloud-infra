@@ -12,11 +12,6 @@ on:
           - plan
           - apply
           - destroy
-      configure_replication:
-        description: "Wire PostgreSQL logical replication from Azure after apply (requires AZURE_POSTGRES_FQDN)"
-        required: false
-        default: true
-        type: boolean
 
 permissions:
   id-token: write
@@ -144,78 +139,6 @@ jobs:
             echo "$(tofu output -raw eks_update_kubeconfig_command)"
             echo "\`\`\`"
           } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Configure PostgreSQL Logical Replication (Azure -> AWS)
-        if: inputs.configure_replication && vars.AZURE_POSTGRES_FQDN != ''
-        shell: bash
-        env:
-          PGPASSWORD: ${{ secrets.DB_PASSWORD }}
-          AZURE_PG_HOST: ${{ vars.AZURE_POSTGRES_FQDN }}
-        run: |
-          if ! command -v psql >/dev/null 2>&1; then
-            sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client >/dev/null
-          fi
-
-          AWS_RDS_HOST="$(tofu output -raw rds_address)"
-          DB_NAME="$(tofu output -raw postgres_db_name)"
-          DB_USER="$(tofu output -raw postgres_admin_user)"
-
-          AZ_CONN="host=${AZURE_PG_HOST} port=5432 dbname=${DB_NAME} user=${DB_USER} sslmode=require"
-          AWS_CONN="host=${AWS_RDS_HOST} port=5432 dbname=${DB_NAME} user=${DB_USER} sslmode=require"
-
-          # Ensure schema and publication exist on Azure publisher (idempotent)
-          psql "$AZ_CONN" -v ON_ERROR_STOP=1 <<'SQL'
-          CREATE TABLE IF NOT EXISTS appointments (
-            id SERIAL PRIMARY KEY,
-            patient_name VARCHAR(100) NOT NULL,
-            specialty VARCHAR(100) NOT NULL,
-            appointment_date VARCHAR(50) NOT NULL,
-            created_on_cloud VARCHAR(50) NOT NULL,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-          );
-
-          DO $$
-          BEGIN
-            IF NOT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = 'medcloud_pub') THEN
-              CREATE PUBLICATION medcloud_pub FOR TABLE appointments;
-            END IF;
-          END $$;
-          SQL
-
-          # Ensure identical schema exists on AWS RDS subscriber
-          psql "$AWS_CONN" -v ON_ERROR_STOP=1 <<'SQL'
-          CREATE TABLE IF NOT EXISTS appointments (
-            id SERIAL PRIMARY KEY,
-            patient_name VARCHAR(100) NOT NULL,
-            specialty VARCHAR(100) NOT NULL,
-            appointment_date VARCHAR(50) NOT NULL,
-            created_on_cloud VARCHAR(50) NOT NULL,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-          );
-          SQL
-
-          # Escape backslashes and single quotes for libpq conninfo string
-          ESCAPED_PW="${PGPASSWORD//\\/\\\\}"
-          ESCAPED_PW="${ESCAPED_PW//\'/\\\'}"
-
-          SUB_EXISTS="$(psql "$AWS_CONN" -tAc "SELECT 1 FROM pg_subscription WHERE subname = 'medcloud_sub';")"
-          if [[ "${SUB_EXISTS}" != "1" ]]; then
-            psql "$AWS_CONN" -v ON_ERROR_STOP=1 <<SQL
-          CREATE SUBSCRIPTION medcloud_sub
-            CONNECTION \$conn\$host=${AZURE_PG_HOST} port=5432 dbname=${DB_NAME} user=${DB_USER} password='${ESCAPED_PW}' sslmode=require\$conn\$
-            PUBLICATION medcloud_pub;
-          SQL
-            echo "Created logical replication subscription medcloud_sub."
-          else
-            echo "Subscription medcloud_sub already exists — skipping."
-          fi
-
-      - name: Note skipped replication wiring
-        if: inputs.configure_replication && vars.AZURE_POSTGRES_FQDN == ''
-        run: |
-          echo "Skipping replication setup: repo variable AZURE_POSTGRES_FQDN is not set yet."
-          echo "### Replication Status" >> "$GITHUB_STEP_SUMMARY"
-          echo "Skipped because \`AZURE_POSTGRES_FQDN\` is not set yet." >> "$GITHUB_STEP_SUMMARY"
 
   destroy:
     name: "Destroy (Requires Approval)"

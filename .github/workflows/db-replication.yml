@@ -1,0 +1,336 @@
+name: "PostgreSQL Logical Replication (Azure -> AWS)"
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Replication action to execute"
+        required: true
+        default: "configure"
+        type: choice
+        options:
+          - configure
+          - verify
+      db_name:
+        description: "PostgreSQL database name"
+        required: false
+        default: "medcloud"
+        type: string
+      db_user:
+        description: "PostgreSQL administrator username"
+        required: false
+        default: "pgadmin"
+        type: string
+      azure_resource_group:
+        description: "Azure Resource Group hosting PostgreSQL Flexible Server"
+        required: false
+        default: "rg-medcloud-azure-primary"
+        type: string
+      rds_instance_id:
+        description: "AWS RDS instance identifier"
+        required: false
+        default: "rds-medcloud-secondary"
+        type: string
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: db-replication
+  cancel-in-progress: false
+
+env:
+  PGCONNECT_TIMEOUT: "15"
+
+jobs:
+  replication:
+    name: "DB Replication (${{ inputs.action }})"
+    runs-on: ubuntu-latest
+    env:
+      PGPASSWORD: ${{ secrets.DB_PASSWORD }}
+      DB_NAME: ${{ inputs.db_name }}
+      DB_USER: ${{ inputs.db_user }}
+      AZURE_RG: ${{ inputs.azure_resource_group }}
+      RDS_ID: ${{ inputs.rds_instance_id }}
+      AWS_REGION: ${{ vars.AWS_REGION }}
+
+    steps:
+      - name: Azure Login (OIDC)
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Preflight secret check
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${PGPASSWORD:-}" ]]; then
+            echo "ERROR: DB_PASSWORD secret is missing or empty." >&2
+            exit 1
+          fi
+          if [[ "${PGPASSWORD}" == *'$conn$'* ]]; then
+            echo "ERROR: DB_PASSWORD cannot literally contain '\$conn\$' (collides with SQL dollar-quoting)." >&2
+            exit 1
+          fi
+
+      - name: Discover live PostgreSQL endpoints
+        id: discover
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Azure PostgreSQL Flexible Server
+          AZ_JSON="$(az postgres flexible-server list --resource-group "${AZURE_RG}" -o json)"
+          AZ_COUNT="$(jq 'length' <<< "${AZ_JSON}")"
+          if [[ "${AZ_COUNT}" -eq 0 ]]; then
+            echo "ERROR: No Azure PostgreSQL Flexible Server found in '${AZURE_RG}'." >&2
+            exit 1
+          fi
+          if [[ "${AZ_COUNT}" -gt 1 ]]; then
+            echo "WARNING: Multiple servers found in '${AZURE_RG}'; using the first entry." >&2
+          fi
+
+          AZ_PG_NAME="$(jq -r '.[0].name // empty' <<< "${AZ_JSON}")"
+          AZ_PG_HOST="$(jq -r '.[0].fullyQualifiedDomainName // empty' <<< "${AZ_JSON}")"
+          AZ_PG_STATE="$(jq -r '.[0].state // empty' <<< "${AZ_JSON}")"
+
+          if [[ -z "${AZ_PG_NAME}" || -z "${AZ_PG_HOST}" || "${AZ_PG_STATE}" != "Ready" ]]; then
+            echo "ERROR: Azure PostgreSQL '${AZ_PG_NAME}' is in state '${AZ_PG_STATE}' (expected 'Ready')." >&2
+            exit 1
+          fi
+
+          # AWS RDS PostgreSQL
+          RDS_JSON="$(aws rds describe-db-instances \
+            --region "${AWS_REGION}" \
+            --db-instance-identifier "${RDS_ID}" \
+            --query "DBInstances[0]" \
+            --output json)"
+
+          AWS_RDS_HOST="$(jq -r '.Endpoint.Address // empty' <<< "${RDS_JSON}")"
+          AWS_RDS_STATUS="$(jq -r '.DBInstanceStatus // empty' <<< "${RDS_JSON}")"
+          AWS_PG_APPLY_STATUS="$(jq -r '.DBParameterGroups[0].ParameterApplyStatus // empty' <<< "${RDS_JSON}")"
+
+          if [[ -z "${AWS_RDS_HOST}" || "${AWS_RDS_STATUS}" != "available" ]]; then
+            echo "ERROR: AWS RDS '${RDS_ID}' is '${AWS_RDS_STATUS}' (expected 'available')." >&2
+            exit 1
+          fi
+
+          if [[ "${AWS_PG_APPLY_STATUS}" == "pending-reboot" ]]; then
+            echo "ERROR: AWS RDS parameter group is 'pending-reboot'. Reboot '${RDS_ID}' first so rds.logical_replication takes effect." >&2
+            exit 1
+          fi
+
+          if [[ "${AWS_PG_APPLY_STATUS}" != "in-sync" ]]; then
+            echo "WARNING: AWS RDS parameter group status is '${AWS_PG_APPLY_STATUS}' (expected 'in-sync')." >&2
+          fi
+
+          {
+            echo "azure_pg_name=${AZ_PG_NAME}"
+            echo "azure_pg_host=${AZ_PG_HOST}"
+            echo "aws_rds_host=${AWS_RDS_HOST}"
+            echo "aws_pg_apply_status=${AWS_PG_APPLY_STATUS}"
+            echo "fw_rule_name=temp-gha-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Discovered Azure: ${AZ_PG_HOST} (${AZ_PG_STATE})"
+          echo "Discovered AWS:   ${AWS_RDS_HOST} (${AWS_RDS_STATUS}, pg=${AWS_PG_APPLY_STATUS})"
+
+      - name: Add temporary Azure firewall rule for runner
+        id: fw_add
+        shell: bash
+        env:
+          AZ_PG_NAME: ${{ steps.discover.outputs.azure_pg_name }}
+          FW_RULE_NAME: ${{ steps.discover.outputs.fw_rule_name }}
+        run: |
+          set -euo pipefail
+          RUNNER_IP="$(curl -fsS --max-time 10 https://checkip.amazonaws.com | tr -d '[:space:]')"
+          az postgres flexible-server firewall-rule create \
+            --resource-group "${AZURE_RG}" \
+            --name "${AZ_PG_NAME}" \
+            --rule-name "${FW_RULE_NAME}" \
+            --start-ip-address "${RUNNER_IP}" \
+            --end-ip-address "${RUNNER_IP}" >/dev/null
+          echo "fw_created=true" >> "$GITHUB_OUTPUT"
+          echo "Added temporary firewall rule '${FW_RULE_NAME}' for runner IP ${RUNNER_IP}."
+
+      - name: Ensure psql client is installed
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v psql >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client >/dev/null
+          fi
+
+      - name: Wait for Azure PostgreSQL connectivity
+        shell: bash
+        env:
+          AZURE_PG_HOST: ${{ steps.discover.outputs.azure_pg_host }}
+        run: |
+          set -euo pipefail
+          AZ_CONN="host=${AZURE_PG_HOST} port=5432 dbname=${DB_NAME} user=${DB_USER} sslmode=require"
+          for attempt in 1 2 3 4; do
+            if psql "${AZ_CONN}" -tAc "SELECT 1;" >/dev/null 2>&1; then
+              echo "Connected to Azure PostgreSQL on attempt ${attempt}."
+              exit 0
+            fi
+            echo "Attempt ${attempt}/4 failed (firewall rule may still be propagating); retrying in 5s..."
+            sleep 5
+          done
+          echo "ERROR: Could not connect to Azure PostgreSQL '${AZURE_PG_HOST}' over TLS." >&2
+          exit 1
+
+      - name: Configure logical replication (Azure -> AWS)
+        if: inputs.action == 'configure'
+        shell: bash
+        env:
+          AZURE_PG_HOST: ${{ steps.discover.outputs.azure_pg_host }}
+          AWS_RDS_HOST: ${{ steps.discover.outputs.aws_rds_host }}
+        run: |
+          set -euo pipefail
+
+          AZ_CONN="host=${AZURE_PG_HOST} port=5432 dbname=${DB_NAME} user=${DB_USER} sslmode=require"
+          AWS_CONN="host=${AWS_RDS_HOST} port=5432 dbname=${DB_NAME} user=${DB_USER} sslmode=require"
+
+          AZ_WAL="$(psql "${AZ_CONN}" -tAc "SHOW wal_level;" | tr -d '[:space:]')"
+          AWS_WAL="$(psql "${AWS_CONN}" -tAc "SHOW wal_level;" | tr -d '[:space:]')"
+          if [[ "${AZ_WAL}" != "logical" ]]; then
+            echo "ERROR: Azure PostgreSQL wal_level is '${AZ_WAL}' (expected 'logical')." >&2
+            exit 1
+          fi
+          if [[ "${AWS_WAL}" != "logical" ]]; then
+            echo "ERROR: AWS RDS wal_level is '${AWS_WAL}' (expected 'logical'). Reboot RDS if parameter group was just updated." >&2
+            exit 1
+          fi
+
+          # Ensure schema and publication exist on Azure publisher (idempotent)
+          psql "${AZ_CONN}" -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE TABLE IF NOT EXISTS appointments (
+            id SERIAL PRIMARY KEY,
+            patient_name VARCHAR(100) NOT NULL,
+            specialty VARCHAR(100) NOT NULL,
+            appointment_date VARCHAR(50) NOT NULL,
+            created_on_cloud VARCHAR(50) NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+          );
+
+          DO $$
+          BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = 'medcloud_pub') THEN
+              CREATE PUBLICATION medcloud_pub FOR TABLE appointments;
+            END IF;
+          END $$;
+          SQL
+
+          # Ensure identical schema exists on AWS RDS subscriber (idempotent)
+          psql "${AWS_CONN}" -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE TABLE IF NOT EXISTS appointments (
+            id SERIAL PRIMARY KEY,
+            patient_name VARCHAR(100) NOT NULL,
+            specialty VARCHAR(100) NOT NULL,
+            appointment_date VARCHAR(50) NOT NULL,
+            created_on_cloud VARCHAR(50) NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+          );
+          SQL
+
+          SUB_EXISTS="$(psql "${AWS_CONN}" -tAc "SELECT 1 FROM pg_subscription WHERE subname = 'medcloud_sub';" | tr -d '[:space:]')"
+          if [[ "${SUB_EXISTS}" == "1" ]]; then
+            SUB_HOST="$(psql "${AWS_CONN}" -tAc "SELECT coalesce((SELECT (regexp_match(subconninfo, 'host=([^[:space:]]+)'))[1] FROM pg_subscription WHERE subname = 'medcloud_sub' LIMIT 1), '');" | tr -d '[:space:]')"
+            if [[ "${SUB_HOST}" != "${AZURE_PG_HOST}" ]]; then
+              echo "ERROR: Existing subscription 'medcloud_sub' points to '${SUB_HOST}', not current Azure host '${AZURE_PG_HOST}'." >&2
+              echo "Drop and recreate it manually before re-running configure." >&2
+              exit 1
+            fi
+            echo "Subscription 'medcloud_sub' already exists and matches '${AZURE_PG_HOST}' — skipping creation."
+          else
+            # Escape backslashes and single quotes for libpq conninfo string
+            ESCAPED_PW="${PGPASSWORD//\\/\\\\}"
+            ESCAPED_PW="${ESCAPED_PW//\'/\\\'}"
+
+            psql "${AWS_CONN}" -v ON_ERROR_STOP=1 <<SQL
+          CREATE SUBSCRIPTION medcloud_sub
+            CONNECTION \$conn\$host=${AZURE_PG_HOST} port=5432 dbname=${DB_NAME} user=${DB_USER} password='${ESCAPED_PW}' sslmode=require\$conn\$
+            PUBLICATION medcloud_pub;
+          SQL
+            echo "Created logical replication subscription 'medcloud_sub'."
+          fi
+
+      - name: Verify replication status & write summary
+        shell: bash
+        env:
+          ACTION: ${{ inputs.action }}
+          AZURE_PG_HOST: ${{ steps.discover.outputs.azure_pg_host }}
+          AWS_RDS_HOST: ${{ steps.discover.outputs.aws_rds_host }}
+          AWS_PG_APPLY: ${{ steps.discover.outputs.aws_pg_apply_status }}
+        run: |
+          set -euo pipefail
+
+          AZ_CONN="host=${AZURE_PG_HOST} port=5432 dbname=${DB_NAME} user=${DB_USER} sslmode=require"
+          AWS_CONN="host=${AWS_RDS_HOST} port=5432 dbname=${DB_NAME} user=${DB_USER} sslmode=require"
+
+          AZ_WAL="$(psql "${AZ_CONN}" -tAc "SHOW wal_level;" | tr -d '[:space:]')"
+          AZ_PUB="$(psql "${AZ_CONN}" -tAc "SELECT count(*) FROM pg_publication WHERE pubname = 'medcloud_pub';" | tr -d '[:space:]')"
+          AZ_TABLE="$(psql "${AZ_CONN}" -tAc "SELECT CASE WHEN to_regclass('public.appointments') IS NULL THEN 'missing' ELSE 'present' END;" | tr -d '[:space:]')"
+          AZ_ROWS="N/A"
+          if [[ "${AZ_TABLE}" == "present" ]]; then
+            AZ_ROWS="$(psql "${AZ_CONN}" -tAc "SELECT count(*) FROM appointments;" | tr -d '[:space:]')"
+          fi
+          AZ_SLOT_STATUS="$(psql "${AZ_CONN}" -tAc "SELECT coalesce((SELECT CASE WHEN active THEN 'active' ELSE 'inactive' END || ' (lag=' || coalesce(pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)), 'n/a') || ')' FROM pg_replication_slots WHERE slot_name = 'medcloud_sub'), 'missing');")"
+
+          AWS_WAL="$(psql "${AWS_CONN}" -tAc "SHOW wal_level;" | tr -d '[:space:]')"
+          AWS_SUB="$(psql "${AWS_CONN}" -tAc "SELECT count(*) FROM pg_subscription WHERE subname = 'medcloud_sub';" | tr -d '[:space:]')"
+          AWS_TABLE="$(psql "${AWS_CONN}" -tAc "SELECT CASE WHEN to_regclass('public.appointments') IS NULL THEN 'missing' ELSE 'present' END;" | tr -d '[:space:]')"
+          AWS_ROWS="N/A"
+          if [[ "${AWS_TABLE}" == "present" ]]; then
+            AWS_ROWS="$(psql "${AWS_CONN}" -tAc "SELECT count(*) FROM appointments;" | tr -d '[:space:]')"
+          fi
+          AWS_SUB_HOST="$(psql "${AWS_CONN}" -tAc "SELECT coalesce((SELECT (regexp_match(subconninfo, 'host=([^[:space:]]+)'))[1] FROM pg_subscription WHERE subname = 'medcloud_sub' LIMIT 1), 'missing');" | tr -d '[:space:]')"
+          AWS_SUB_PID="$(psql "${AWS_CONN}" -tAc "SELECT coalesce((SELECT pid::text FROM pg_stat_subscription WHERE subname = 'medcloud_sub' AND relid IS NULL LIMIT 1), '');" | tr -d '[:space:]')"
+          AWS_SUB_LSN="$(psql "${AWS_CONN}" -tAc "SELECT coalesce((SELECT coalesce(latest_end_lsn::text, 'none') FROM pg_stat_subscription WHERE subname = 'medcloud_sub' AND relid IS NULL LIMIT 1), 'n/a');" | tr -d '[:space:]')"
+
+          if [[ "${AZ_PUB}" == "1" ]]; then PUB_ICON="✅"; else PUB_ICON="❌"; fi
+          if [[ "${AWS_SUB}" == "1" && "${AWS_SUB_HOST}" == "${AZURE_PG_HOST}" ]]; then SUB_ICON="✅"; else SUB_ICON="❌"; fi
+          if [[ -n "${AWS_SUB_PID}" ]]; then WORKER_ICON="✅ Running (PID ${AWS_SUB_PID}, LSN ${AWS_SUB_LSN})"; else WORKER_ICON="❌ Not running"; fi
+          if [[ "${AZ_WAL}" == "logical" && "${AWS_WAL}" == "logical" ]]; then WAL_ICON="✅"; else WAL_ICON="❌"; fi
+
+          {
+            echo "### PostgreSQL Logical Replication Status (\`${ACTION}\`)"
+            echo ""
+            echo "| Check | Status | Details |"
+            echo "| :--- | :--- | :--- |"
+            echo "| \`wal_level\` | ${WAL_ICON} | Azure: \`${AZ_WAL}\` / AWS: \`${AWS_WAL}\` (param group: \`${AWS_PG_APPLY}\`) |"
+            echo "| Publication (\`medcloud_pub\`) | ${PUB_ICON} | Azure host: \`${AZURE_PG_HOST}\` |"
+            echo "| Azure slot (\`medcloud_sub\`) | — | \`${AZ_SLOT_STATUS}\` |"
+            echo "| Subscription (\`medcloud_sub\`) | ${SUB_ICON} | AWS host: \`${AWS_RDS_HOST}\` -> target: \`${AWS_SUB_HOST}\` |"
+            echo "| Apply worker | ${WORKER_ICON} | \`pg_stat_subscription\` (main apply worker) |"
+            echo "| \`appointments\` table | — | Azure: \`${AZ_TABLE}\` (${AZ_ROWS} rows) / AWS: \`${AWS_TABLE}\` (${AWS_ROWS} rows) |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ "${ACTION}" == "verify" ]]; then
+            if [[ "${AZ_PUB}" != "1" || "${AWS_SUB}" != "1" || "${AWS_SUB_HOST}" != "${AZURE_PG_HOST}" || -z "${AWS_SUB_PID}" ]]; then
+              echo "ERROR: Replication verification failed — check Job Summary for details." >&2
+              exit 1
+            fi
+          fi
+
+      - name: Remove temporary Azure firewall rule
+        if: always() && steps.fw_add.outputs.fw_created == 'true'
+        shell: bash
+        env:
+          AZ_PG_NAME: ${{ steps.discover.outputs.azure_pg_name }}
+          FW_RULE_NAME: ${{ steps.discover.outputs.fw_rule_name }}
+        run: |
+          az postgres flexible-server firewall-rule delete \
+            --resource-group "${AZURE_RG}" \
+            --name "${AZ_PG_NAME}" \
+            --rule-name "${FW_RULE_NAME}" \
+            --yes >/dev/null || true
