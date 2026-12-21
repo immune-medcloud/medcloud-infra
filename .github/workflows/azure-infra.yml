@@ -34,7 +34,6 @@ env:
 jobs:
   plan:
     name: "Plan (No Approval Required)"
-    if: inputs.action == 'plan' || inputs.action == 'apply'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -78,12 +77,18 @@ jobs:
             -backend-config="key=azure-primary.tfstate"
 
       - name: OpenTofu Validate & Plan
+        env:
+          ACTION: ${{ inputs.action }}
         run: |
           tofu validate
-          tofu plan -no-color -out=tfplan
+          PLAN_ARGS=(-no-color -out=tfplan)
+          if [[ "${ACTION}" == "destroy" ]]; then
+            PLAN_ARGS=(-destroy "${PLAN_ARGS[@]}")
+          fi
+          tofu plan "${PLAN_ARGS[@]}"          
           {
-            echo "### OpenTofu Plan Summary (Azure Primary)"
-            echo "Encrypted plan generated successfully for \`${{ vars.AZURE_LOCATION }}\`."
+            echo "### OpenTofu Plan Summary (Azure Primary — \`${ACTION}\`)"
+            echo "Encrypted plan (\`${ACTION}\`) generated successfully for \`${{ vars.AZURE_LOCATION }}\`."
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Remove local encrypted plan file
@@ -149,6 +154,7 @@ jobs:
 
   destroy:
     name: "Destroy (Requires Approval)"
+    needs: [plan]
     if: inputs.action == 'destroy'
     environment: azure-primary
     runs-on: ubuntu-latest
