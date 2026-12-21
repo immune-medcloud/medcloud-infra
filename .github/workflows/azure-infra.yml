@@ -95,15 +95,51 @@ jobs:
           PLAN_EXIT=${PIPESTATUS[0]}
           set -e
 
-          if [[ "${PLAN_EXIT}" -eq 0 ]]; then
-            STATUS_LINE="Encrypted plan (\`${ACTION}\`) generated successfully for \`${AZURE_LOCATION}\`."
-          else
+          PLAN_LINE="$(grep -E '^Plan: [0-9]+ to ' plan.txt | tail -n 1 | tr -d '\r' || true)"
+          NO_CHANGES_LINE="$(grep -E '^No changes\.' plan.txt | tail -n 1 | tr -d '\r' || true)"
+
+          if [[ "${PLAN_EXIT}" -ne 0 ]]; then
             STATUS_LINE="Plan (\`${ACTION}\`) failed (exit code \`${PLAN_EXIT}\`) for \`${AZURE_LOCATION}\`."
+            ALERT_TYPE='[!CAUTION]'
+            SUMMARY_BADGE="❌ **Plan failed (exit code \`${PLAN_EXIT}\`).**"
+          else
+            STATUS_LINE="Encrypted plan (\`${ACTION}\`) generated successfully for \`${AZURE_LOCATION}\`."
+            if [[ -n "${PLAN_LINE}" ]]; then
+              ADD_COUNT="$(sed -nE 's/.* ([0-9]+) to add.*/\1/p' <<< "${PLAN_LINE}")"
+              CHANGE_COUNT="$(sed -nE 's/.* ([0-9]+) to change.*/\1/p' <<< "${PLAN_LINE}")"
+              DESTROY_COUNT="$(sed -nE 's/.* ([0-9]+) to destroy.*/\1/p' <<< "${PLAN_LINE}")"
+              ADD_COUNT="${ADD_COUNT:-0}"
+              CHANGE_COUNT="${CHANGE_COUNT:-0}"
+              DESTROY_COUNT="${DESTROY_COUNT:-0}"
+
+              if [[ "${DESTROY_COUNT}" -gt 0 ]]; then
+                ALERT_TYPE='[!CAUTION]'
+                SUMMARY_BADGE="🔴 **${PLAN_LINE}**"
+              elif [[ "${CHANGE_COUNT}" -gt 0 ]]; then
+                ALERT_TYPE='[!WARNING]'
+                SUMMARY_BADGE="🟡 **${PLAN_LINE}**"
+              elif [[ "${ADD_COUNT}" -gt 0 ]]; then
+                ALERT_TYPE='[!TIP]'
+                SUMMARY_BADGE="🟢 **${PLAN_LINE}**"
+              else
+                ALERT_TYPE='[!NOTE]'
+                SUMMARY_BADGE="⚪ **${PLAN_LINE}**"
+              fi
+            elif [[ -n "${NO_CHANGES_LINE}" ]]; then
+              ALERT_TYPE='[!NOTE]'
+              SUMMARY_BADGE="⚪ **${NO_CHANGES_LINE}**"
+            else
+              ALERT_TYPE='[!NOTE]'
+              SUMMARY_BADGE="⚪ **Plan completed (check output below for details).**"
+            fi
           fi
 
           {
             echo "### OpenTofu Plan Summary (Azure Primary — \`${ACTION}\`)"
             echo "${STATUS_LINE}"
+            echo ""
+            echo "> ${ALERT_TYPE}"
+            echo "> ${SUMMARY_BADGE}"
             echo ""
             echo "<details><summary>View plan output</summary>"
             echo ""
