@@ -77,23 +77,64 @@ jobs:
             -backend-config="key=azure-primary.tfstate"
 
       - name: OpenTofu Validate & Plan
+        shell: bash
         env:
           ACTION: ${{ inputs.action }}
+          AZURE_LOCATION: ${{ vars.AZURE_LOCATION }}
         run: |
+          set -euo pipefail
           tofu validate
+
           PLAN_ARGS=(-no-color -out=tfplan)
           if [[ "${ACTION}" == "destroy" ]]; then
             PLAN_ARGS=(-destroy "${PLAN_ARGS[@]}")
           fi
-          tofu plan "${PLAN_ARGS[@]}"          
+
+          set +e
+          tofu plan "${PLAN_ARGS[@]}" 2>&1 | tee plan.txt
+          PLAN_EXIT=${PIPESTATUS[0]}
+          set -e
+
+          if [[ "${PLAN_EXIT}" -eq 0 ]]; then
+            STATUS_LINE="Encrypted plan (\`${ACTION}\`) generated successfully for \`${AZURE_LOCATION}\`."
+          else
+            STATUS_LINE="Plan (\`${ACTION}\`) failed (exit code \`${PLAN_EXIT}\`) for \`${AZURE_LOCATION}\`."
+          fi
+
           {
             echo "### OpenTofu Plan Summary (Azure Primary — \`${ACTION}\`)"
-            echo "Encrypted plan (\`${ACTION}\`) generated successfully for \`${{ vars.AZURE_LOCATION }}\`."
+            echo "${STATUS_LINE}"
+            echo ""
+            echo "<details><summary>View plan output</summary>"
+            echo ""
+            echo "\`\`\`text"
+            if [[ -f plan.txt ]]; then
+              if (( $(wc -c < plan.txt) > 900000 )); then
+                head -c 900000 plan.txt
+                echo ""
+                echo "... [truncated to fit GitHub Job Summary 1 MiB limit — check step logs for full output]"
+              else
+                cat plan.txt
+              fi
+            fi
+            echo "\`\`\`"
+            echo ""
+            echo "</details>"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Remove local encrypted plan file
+          exit "${PLAN_EXIT}"
+
+      - name: Upload encrypted plan artifact (48h)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: azure-tfplan-${{ inputs.action }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.TF_WORKING_DIR }}/tfplan
+          retention-days: 2
+          if-no-files-found: error
+
+      - name: Remove local plan files
         if: always()
-        run: rm -f tfplan
+        run: rm -f tfplan plan.txt
 
   apply:
     name: "Apply (Requires Approval)"
