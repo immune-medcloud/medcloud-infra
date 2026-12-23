@@ -31,3 +31,7 @@ output "postgres_db_name" {
 output "postgres_admin_user" {
   value = aws_db_instance.postgres.username
 }
+output "ecr_repository_urls" {
+  description = "ECR repository URLs for medcloud-app images"
+  value       = { for name, repo in aws_ecr_repository.app : name => repo.repository_url }
+}

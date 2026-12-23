@@ -11,6 +11,7 @@ on:
         options:
           - configure
           - verify
+          - reset-legacy
       db_name:
         description: "PostgreSQL database name"
         required: false
@@ -211,35 +212,38 @@ jobs:
             exit 1
           fi
 
-          # Ensure schema and publication exist on Azure publisher (idempotent)
-          psql "${AZ_CONN}" -v ON_ERROR_STOP=1 <<'SQL'
-          CREATE TABLE IF NOT EXISTS appointments (
-            id SERIAL PRIMARY KEY,
-            patient_name VARCHAR(100) NOT NULL,
-            specialty VARCHAR(100) NOT NULL,
-            appointment_date VARCHAR(50) NOT NULL,
-            created_on_cloud VARCHAR(50) NOT NULL,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-          );
+          # The schema is owned by medcloud-app (SQLAlchemy creates doctors, patients
+          # and appointments when the API starts on AKS and on EKS). This workflow
+          # only publishes those tables; it never defines them (ADR-003, ADR-006).
+          APP_TABLES="doctors patients appointments"
+          check_app_schema() {
+            local conn="$1" side="$2" t legacy
+            legacy="$(psql "${conn}" -tAc "SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND table_name='appointments' AND column_name='patient_name';" | tr -d '[:space:]')"
+            if [[ "${legacy}" != "0" ]]; then
+              echo "ERROR: ${side} still has the legacy placeholder 'appointments' table (patient_name, specialty...)." >&2
+              echo "Run this workflow once with action 'reset-legacy', redeploy medcloud-app, then re-run 'configure'." >&2
+              exit 1
+            fi
+            for t in ${APP_TABLES}; do
+              if [[ "$(psql "${conn}" -tAc "SELECT to_regclass('public.${t}') IS NOT NULL;" | tr -d '[:space:]')" != "t" ]]; then
+                echo "ERROR: table '${t}' not found on ${side}. Deploy medcloud-app (deploy-aks.yml / deploy-eks.yml) first so the API creates its schema." >&2
+                exit 1
+              fi
+            done
+          }
+          check_app_schema "${AZ_CONN}" "Azure (publisher)"
+          check_app_schema "${AWS_CONN}" "AWS RDS (subscriber)"
 
+          # Publication with exactly the application tables (idempotent)
+          psql "${AZ_CONN}" -v ON_ERROR_STOP=1 <<'SQL'
           DO $$
           BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = 'medcloud_pub') THEN
-              CREATE PUBLICATION medcloud_pub FOR TABLE appointments;
+              CREATE PUBLICATION medcloud_pub FOR TABLE doctors, patients, appointments;
+            ELSE
+              ALTER PUBLICATION medcloud_pub SET TABLE doctors, patients, appointments;
             END IF;
           END $$;
-          SQL
-
-          # Ensure identical schema exists on AWS RDS subscriber (idempotent)
-          psql "${AWS_CONN}" -v ON_ERROR_STOP=1 <<'SQL'
-          CREATE TABLE IF NOT EXISTS appointments (
-            id SERIAL PRIMARY KEY,
-            patient_name VARCHAR(100) NOT NULL,
-            specialty VARCHAR(100) NOT NULL,
-            appointment_date VARCHAR(50) NOT NULL,
-            created_on_cloud VARCHAR(50) NOT NULL,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-          );
           SQL
 
           SUB_EXISTS="$(psql "${AWS_CONN}" -tAc "SELECT 1 FROM pg_subscription WHERE subname = 'medcloud_sub';" | tr -d '[:space:]')"
@@ -250,7 +254,8 @@ jobs:
               echo "Drop and recreate it manually before re-running configure." >&2
               exit 1
             fi
-            echo "Subscription 'medcloud_sub' already exists and matches '${AZURE_PG_HOST}' — skipping creation."
+            psql "${AWS_CONN}" -v ON_ERROR_STOP=1 -c "ALTER SUBSCRIPTION medcloud_sub REFRESH PUBLICATION;"
+            echo "Subscription 'medcloud_sub' already exists and matches '${AZURE_PG_HOST}' — refreshed its table list."
           else
             # Escape backslashes and single quotes for libpq conninfo string
             ESCAPED_PW="${PGPASSWORD//\\/\\\\}"
@@ -263,6 +268,39 @@ jobs:
           SQL
             echo "Created logical replication subscription 'medcloud_sub'."
           fi
+
+      - name: Reset legacy placeholder schema (one-time)
+        if: inputs.action == 'reset-legacy'
+        shell: bash
+        env:
+          AZURE_PG_HOST: ${{ steps.discover.outputs.azure_pg_host }}
+          AWS_RDS_HOST: ${{ steps.discover.outputs.aws_rds_host }}
+        run: |
+          set -euo pipefail
+          # Earlier versions of this workflow created a placeholder 'appointments'
+          # table (patient_name, specialty, ...) that collides with medcloud-app's
+          # schema. This drops the replication objects and ONLY that legacy table;
+          # application tables (doctor_id/patient_id schema) are never touched.
+          AZ_CONN="host=${AZURE_PG_HOST} port=5432 dbname=${DB_NAME} user=${DB_USER} sslmode=require"
+          AWS_CONN="host=${AWS_RDS_HOST} port=5432 dbname=${DB_NAME} user=${DB_USER} sslmode=require"
+          is_legacy() {
+            psql "$1" -tAc "SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND table_name='appointments' AND column_name='patient_name';" | tr -d '[:space:]'
+          }
+
+          # Subscriber first: dropping the subscription also removes its slot on Azure
+          psql "${AWS_CONN}" -v ON_ERROR_STOP=1 -c "DROP SUBSCRIPTION IF EXISTS medcloud_sub;"
+          psql "${AZ_CONN}" -v ON_ERROR_STOP=1 -c "DROP PUBLICATION IF EXISTS medcloud_pub;"
+
+          for side in Azure AWS; do
+            if [[ "${side}" == "Azure" ]]; then conn="${AZ_CONN}"; else conn="${AWS_CONN}"; fi
+            if [[ "$(is_legacy "${conn}")" != "0" ]]; then
+              psql "${conn}" -v ON_ERROR_STOP=1 -c "DROP TABLE appointments;"
+              echo "${side}: legacy placeholder table 'appointments' dropped."
+            else
+              echo "${side}: no legacy table found — nothing dropped."
+            fi
+          done
+          echo "Next: redeploy medcloud-app (AKS, then EKS) and re-run this workflow with 'configure'."
 
       - name: Verify replication status & write summary
         shell: bash
@@ -279,20 +317,23 @@ jobs:
 
           AZ_WAL="$(psql "${AZ_CONN}" -tAc "SHOW wal_level;" | tr -d '[:space:]')"
           AZ_PUB="$(psql "${AZ_CONN}" -tAc "SELECT count(*) FROM pg_publication WHERE pubname = 'medcloud_pub';" | tr -d '[:space:]')"
-          AZ_TABLE="$(psql "${AZ_CONN}" -tAc "SELECT CASE WHEN to_regclass('public.appointments') IS NULL THEN 'missing' ELSE 'present' END;" | tr -d '[:space:]')"
-          AZ_ROWS="N/A"
-          if [[ "${AZ_TABLE}" == "present" ]]; then
-            AZ_ROWS="$(psql "${AZ_CONN}" -tAc "SELECT count(*) FROM appointments;" | tr -d '[:space:]')"
-          fi
+          table_rows() {
+            local conn="$1" t out=""
+            for t in doctors patients appointments; do
+              if [[ "$(psql "${conn}" -tAc "SELECT to_regclass('public.${t}') IS NOT NULL;" | tr -d '[:space:]')" == "t" ]]; then
+                out+="${t}=$(psql "${conn}" -tAc "SELECT count(*) FROM ${t};" | tr -d '[:space:]') "
+              else
+                out+="${t}=missing "
+              fi
+            done
+            echo "${out% }"
+          }
+          AZ_ROWS="$(table_rows "${AZ_CONN}")"
           AZ_SLOT_STATUS="$(psql "${AZ_CONN}" -tAc "SELECT coalesce((SELECT CASE WHEN active THEN 'active' ELSE 'inactive' END || ' (lag=' || coalesce(pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)), 'n/a') || ')' FROM pg_replication_slots WHERE slot_name = 'medcloud_sub'), 'missing');")"
 
           AWS_WAL="$(psql "${AWS_CONN}" -tAc "SHOW wal_level;" | tr -d '[:space:]')"
           AWS_SUB="$(psql "${AWS_CONN}" -tAc "SELECT count(*) FROM pg_subscription WHERE subname = 'medcloud_sub';" | tr -d '[:space:]')"
-          AWS_TABLE="$(psql "${AWS_CONN}" -tAc "SELECT CASE WHEN to_regclass('public.appointments') IS NULL THEN 'missing' ELSE 'present' END;" | tr -d '[:space:]')"
-          AWS_ROWS="N/A"
-          if [[ "${AWS_TABLE}" == "present" ]]; then
-            AWS_ROWS="$(psql "${AWS_CONN}" -tAc "SELECT count(*) FROM appointments;" | tr -d '[:space:]')"
-          fi
+          AWS_ROWS="$(table_rows "${AWS_CONN}")"
           AWS_SUB_HOST="$(psql "${AWS_CONN}" -tAc "SELECT coalesce((SELECT (regexp_match(subconninfo, 'host=([^[:space:]]+)'))[1] FROM pg_subscription WHERE subname = 'medcloud_sub' LIMIT 1), 'missing');" | tr -d '[:space:]')"
           AWS_SUB_PID="$(psql "${AWS_CONN}" -tAc "SELECT coalesce((SELECT pid::text FROM pg_stat_subscription WHERE subname = 'medcloud_sub' AND relid IS NULL LIMIT 1), '');" | tr -d '[:space:]')"
           AWS_SUB_LSN="$(psql "${AWS_CONN}" -tAc "SELECT coalesce((SELECT coalesce(latest_end_lsn::text, 'none') FROM pg_stat_subscription WHERE subname = 'medcloud_sub' AND relid IS NULL LIMIT 1), 'n/a');" | tr -d '[:space:]')"
@@ -312,7 +353,7 @@ jobs:
             echo "| Azure slot (\`medcloud_sub\`) | — | \`${AZ_SLOT_STATUS}\` |"
             echo "| Subscription (\`medcloud_sub\`) | ${SUB_ICON} | AWS host: \`${AWS_RDS_HOST}\` -> target: \`${AWS_SUB_HOST}\` |"
             echo "| Apply worker | ${WORKER_ICON} | \`pg_stat_subscription\` (main apply worker) |"
-            echo "| \`appointments\` table | — | Azure: \`${AZ_TABLE}\` (${AZ_ROWS} rows) / AWS: \`${AWS_TABLE}\` (${AWS_ROWS} rows) |"
+            echo "| App tables (rows) | — | Azure: \`${AZ_ROWS}\` / AWS: \`${AWS_ROWS}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
           if [[ "${ACTION}" == "verify" ]]; then

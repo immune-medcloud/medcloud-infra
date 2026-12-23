@@ -110,6 +110,27 @@ else
   fi
 fi
 
+# Check constrained RBAC delegation (AcrPull only) for the OIDC principal.
+# Contributor cannot create role assignments, but OpenTofu must grant the AKS
+# kubelet identity AcrPull on the ACR (ADR-006). The ABAC condition restricts
+# the delegation to assigning/removing AcrPull and nothing else.
+ACRPULL_ROLE_GUID="7f951dda-4ed3-4680-a7ca-43fe172d538d"
+RBAC_ADMIN_ROLE="Role Based Access Control Administrator"
+RBAC_CONDITION="((!(ActionMatches{'Microsoft.Authorization/roleAssignments/write'})) OR (@Request[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {${ACRPULL_ROLE_GUID}})) AND ((!(ActionMatches{'Microsoft.Authorization/roleAssignments/delete'})) OR (@Resource[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {${ACRPULL_ROLE_GUID}}))"
+RBAC_ROLE_ID=""
+if [[ -n "$SP_OBJ_ID" ]]; then
+  RBAC_ROLE_ID=$(az role assignment list \
+    --assignee "$SP_OBJ_ID" \
+    --role "$RBAC_ADMIN_ROLE" \
+    --scope "/subscriptions/${AZ_SUB_ID}" \
+    --query "[0].id" -o tsv 2>/dev/null || true)
+fi
+if [[ -z "$RBAC_ROLE_ID" ]]; then
+  PLAN_RBAC="[CREATE] RBAC Role '${RBAC_ADMIN_ROLE}' on subscription (ABAC-constrained to AcrPull)"
+else
+  PLAN_RBAC="[EXISTS] RBAC Role '${RBAC_ADMIN_ROLE}' (constrained delegation)"
+fi
+
 # Helper to inspect a federated credential
 declare -A FED_CRED_NAMES
 declare -A FED_CRED_SUBJS
@@ -218,6 +239,7 @@ echo " Planned Resource Actions:"
 echo "  • ${PLAN_APP}"
 echo "  • ${PLAN_SP}"
 echo "  • ${PLAN_ROLE}"
+echo "  • ${PLAN_RBAC}"
 for LINE in "${PLAN_FED_LINES[@]}"; do
   echo "  • ${LINE}"
 done
@@ -255,6 +277,18 @@ if [[ -z "$ROLE_ID" ]]; then
     --assignee-principal-type "ServicePrincipal" \
     --role "Contributor" \
     --scope "/subscriptions/${AZ_SUB_ID}" >/dev/null
+fi
+
+if [[ -z "$RBAC_ROLE_ID" ]]; then
+  echo "  → Assigning constrained '${RBAC_ADMIN_ROLE}' (AcrPull only) on subscription..."
+  az role assignment create \
+    --assignee-object-id "$SP_OBJ_ID" \
+    --assignee-principal-type "ServicePrincipal" \
+    --role "$RBAC_ADMIN_ROLE" \
+    --scope "/subscriptions/${AZ_SUB_ID}" \
+    --condition "$RBAC_CONDITION" \
+    --condition-version "2.0" \
+    --description "MedCloud CI: may only assign AcrPull (AKS kubelet -> ACR)" >/dev/null
 fi
 
 for KEY in "${FED_CRED_KEYS[@]}"; do
