@@ -230,3 +230,41 @@ resource "aws_db_instance" "postgres" {
   skip_final_snapshot    = true
   deletion_protection    = false
 }
+# ------------------------------------------------------------------------------
+# 4. ECR Repositories (medcloud-app images for the standby EKS cluster)
+# See ADR-006. force_delete lets the cost-saving destroy/apply cycle (scenario C)
+# remove them; medcloud-app's deploy-eks.yml rebuilds any missing image tag.
+# ------------------------------------------------------------------------------
+resource "aws_ecr_repository" "app" {
+  for_each = toset(["medcloud-api", "medcloud-web"])
+
+  name                 = each.key
+  image_tag_mutability = "IMMUTABLE" # tags are commit SHAs
+  force_delete         = true
+
+  image_scanning_configuration {
+    scan_on_push = true
+  }
+
+  encryption_configuration {
+    encryption_type = "AES256"
+  }
+}
+
+resource "aws_ecr_lifecycle_policy" "app" {
+  for_each   = aws_ecr_repository.app
+  repository = each.value.name
+
+  policy = jsonencode({
+    rules = [{
+      rulePriority = 1
+      description  = "Keep the last 10 images"
+      selection = {
+        tagStatus   = "any"
+        countType   = "imageCountMoreThan"
+        countNumber = 10
+      }
+      action = { type = "expire" }
+    }]
+  })
+}

@@ -114,8 +114,8 @@
 | `scripts/bootstrap-azure.sh`        | Idempotently provisions Entra ID App/SP, numeric-ID OIDC federated credentials, `azure-primary` approval environment, Storage Account backend, and GitHub variables/secrets.                                             |
 | `scripts/bootstrap-aws.sh`          | Idempotently activates opt-in AWS region (`eu-south-2` if disabled), provisions IAM OIDC provider, org/repo-ID-scoped role, `aws-standby` approval environment, versioned S3 state bucket, and GitHub variables/secrets. |
 | `scripts/grant-repo-access.sh`      | Creates the `developers` GitHub team and grants Write (`push`) access across all organization repositories.                                                                                                              |
-| `terraform/azure/`                  | OpenTofu stack (`>= 1.13.0`, AES-GCM encrypted state) for Azure Resource Group, VNet, AKS, and PostgreSQL 16 Flexible Server (`wal_level = logical`).                                                                    |
-| `terraform/aws/`                    | OpenTofu stack (`>= 1.13.0`, AES-GCM encrypted state) for AWS VPC, EKS (`t4g.small`), and RDS PostgreSQL 16 (`rds.logical_replication = 1`).                                                                             |
+| `terraform/azure/`                  | OpenTofu stack (`>= 1.13.0`, AES-GCM encrypted state) for Azure Resource Group, VNet, AKS, Container Registry (ACR + AKS `AcrPull`), and PostgreSQL 16 Flexible Server (`wal_level = logical`).                                                                    |
+| `terraform/aws/`                    | OpenTofu stack (`>= 1.13.0`, AES-GCM encrypted state) for AWS VPC, EKS (`t4g.small`), ECR repositories (`medcloud-api`, `medcloud-web`), and RDS PostgreSQL 16 (`rds.logical_replication = 1`).                                                                             |
 | `docs/`                             | Architecture Decision Records (`docs/adr/`), DR operational runbook (`docs/runbooks/`), and Excalidraw architecture source.                                                                                              |
 
 ---

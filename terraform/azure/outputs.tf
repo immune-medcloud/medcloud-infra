@@ -25,3 +25,12 @@ output "postgres_db_name" {
 output "postgres_admin_user" {
   value = azurerm_postgresql_flexible_server.postgres.administrator_login
 }
+output "acr_name" {
+  description = "Azure Container Registry name (ACR_NAME override in medcloud-app)"
+  value       = azurerm_container_registry.acr.name
+}
+
+output "acr_login_server" {
+  description = "Azure Container Registry login server"
+  value       = azurerm_container_registry.acr.login_server
+}

@@ -108,3 +108,25 @@ resource "azurerm_postgresql_flexible_server_database" "medcloud" {
   collation = "en_US.utf8"
   charset   = "utf8"
 }
+# ------------------------------------------------------------------------------
+# Azure Container Registry (medcloud-app images for the primary AKS cluster)
+# See ADR-006: one registry per cloud so each cluster pulls from its own provider.
+# ------------------------------------------------------------------------------
+resource "azurerm_container_registry" "acr" {
+  name                = "acr${var.project_name}${random_string.suffix.result}" # alphanumeric, globally unique
+  resource_group_name = azurerm_resource_group.primary.name
+  location            = azurerm_resource_group.primary.location
+  sku                 = "Basic"
+  admin_enabled       = false # pulls via AKS kubelet identity, pushes via GitHub OIDC
+  tags                = local.tags
+}
+
+# AKS kubelet identity -> AcrPull. Requires the constrained
+# "Role Based Access Control Administrator" assignment created by
+# scripts/bootstrap-azure.sh (Contributor alone cannot assign roles).
+resource "azurerm_role_assignment" "aks_acr_pull" {
+  scope                            = azurerm_container_registry.acr.id
+  role_definition_name             = "AcrPull"
+  principal_id                     = azurerm_kubernetes_cluster.aks.kubelet_identity[0].object_id
+  skip_service_principal_aad_check = true
+}
