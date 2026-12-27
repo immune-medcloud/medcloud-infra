@@ -1,0 +1,566 @@
+name: "Multi-Cloud Infrastructure Status (Read-Only)"
+
+on:
+  workflow_dispatch:
+    inputs:
+      azure_resource_group:
+        description: "Azure Resource Group hosting AKS, ACR, and PostgreSQL"
+        required: false
+        default: "rg-medcloud-azure-primary"
+        type: string
+      aks_cluster_name:
+        description: "Azure AKS cluster name"
+        required: false
+        default: "aks-medcloud-primary"
+        type: string
+      eks_cluster_name:
+        description: "AWS EKS cluster name"
+        required: false
+        default: "eks-medcloud-secondary"
+        type: string
+      rds_instance_id:
+        description: "AWS RDS instance identifier"
+        required: false
+        default: "rds-medcloud-secondary"
+        type: string
+      k8s_namespace:
+        description: "Kubernetes namespace hosting MedCloud workloads"
+        required: false
+        default: "medcloud"
+        type: string
+      db_name:
+        description: "PostgreSQL database name"
+        required: false
+        default: "medcloud"
+        type: string
+      db_user:
+        description: "PostgreSQL administrator username"
+        required: false
+        default: "pgadmin"
+        type: string
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: infra-status
+  cancel-in-progress: true
+
+env:
+  PGCONNECT_TIMEOUT: "10"
+
+jobs:
+  status:
+    name: "Inspect Azure, AWS, Replication & DNS"
+    runs-on: ubuntu-latest
+    env:
+      AZURE_RG: ${{ inputs.azure_resource_group }}
+      AKS_CLUSTER: ${{ inputs.aks_cluster_name }}
+      EKS_CLUSTER: ${{ inputs.eks_cluster_name }}
+      RDS_ID: ${{ inputs.rds_instance_id }}
+      K8S_NS: ${{ inputs.k8s_namespace }}
+      DB_NAME: ${{ inputs.db_name }}
+      DB_USER: ${{ inputs.db_user }}
+      AZURE_LOCATION: ${{ vars.AZURE_LOCATION }}
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      CF_ZONE_ID: ${{ vars.CF_ZONE_ID }}
+      CF_RECORD_ID: ${{ vars.CF_RECORD_ID }}
+      CF_RECORD_NAME: ${{ vars.CF_RECORD_NAME }}
+      CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+      PGPASSWORD: ${{ secrets.DB_PASSWORD }}
+
+    steps:
+      - name: Initialize run metadata
+        id: init
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+          echo "fw_rule_name=temp-status-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+
+      - name: Azure Login (OIDC)
+        id: az_login
+        continue-on-error: true
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Configure AWS Credentials (OIDC)
+        id: aws_login
+        continue-on-error: true
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Ensure psql is available
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v psql >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client >/dev/null
+          fi
+
+      # ------------------------------------------------------------------------
+      # 1. Inspect Azure Primary (spaincentral)
+      # ------------------------------------------------------------------------
+      - name: Inspect Azure Primary (AKS, ACR, PostgreSQL)
+        id: azure
+        shell: bash
+        env:
+          AZ_LOGIN_OUTCOME: ${{ steps.az_login.outcome }}
+          FW_RULE_NAME: ${{ steps.init.outputs.fw_rule_name }}
+        run: |
+          set -euo pipefail
+
+          RG_STATUS="⚪ Not found"
+          AKS_STATUS="⚪ Not provisioned"
+          AKS_NODES="n/a"
+          AKS_DEPLOY="n/a"
+          AKS_LB="none"
+          ACR_STATUS="⚪ Not provisioned"
+          PG_STATUS="⚪ Not provisioned"
+          PG_NAME=""
+          PG_HOST="n/a"
+          PG_WAL="n/a"
+          PG_RO="n/a"
+          PG_REPL_ROLE="n/a"
+          PG_PUB="n/a"
+          PG_SLOT="n/a"
+          PG_ROWS="n/a"
+          FW_CREATED="false"
+
+          if [[ "${AZ_LOGIN_OUTCOME}" != "success" ]]; then
+            RG_STATUS="❌ OIDC login failed"
+            AKS_STATUS="❌ Unreachable"
+            ACR_STATUS="❌ Unreachable"
+            PG_STATUS="❌ Unreachable"
+          elif [[ "$(az group exists --name "${AZURE_RG}" 2>/dev/null || echo false)" == "true" ]]; then
+            RG_LOC="$(az group show --name "${AZURE_RG}" --query location -o tsv 2>/dev/null || echo unknown)"
+            RG_STATUS="✅ Exists (\`${RG_LOC}\`)"
+
+            # AKS
+            AKS_JSON="$(az aks show --resource-group "${AZURE_RG}" --name "${AKS_CLUSTER}" -o json 2>/dev/null || true)"
+            if [[ -n "${AKS_JSON}" ]]; then
+              AKS_STATE="$(jq -r '.provisioningState // "unknown"' <<< "${AKS_JSON}")"
+              AKS_VER="$(jq -r '.currentKubernetesVersion // .kubernetesVersion // "unknown"' <<< "${AKS_JSON}")"
+              AKS_STATUS="✅ ${AKS_STATE} (K8s \`${AKS_VER}\`)"
+
+              if timeout 20 az aks get-credentials \
+                --resource-group "${AZURE_RG}" \
+                --name "${AKS_CLUSTER}" \
+                --overwrite-existing >/dev/null 2>&1; then
+                TOTAL_N="$(kubectl get nodes --no-headers 2>/dev/null | wc -l | tr -d '[:space:]')"
+                READY_N="$(kubectl get nodes --no-headers 2>/dev/null | awk '$2 ~ /^Ready/ {c++} END {print c+0}')"
+                AKS_NODES="${READY_N}/${TOTAL_N} Ready"
+
+                DEPLOY_PARTS=()
+                for dep in medcloud-api medcloud-web; do
+                  DEP_OUT="$(kubectl -n "${K8S_NS}" get deployment "${dep}" -o jsonpath='{.status.readyReplicas}/{.spec.replicas}' 2>/dev/null || true)"
+                  if [[ -n "${DEP_OUT}" ]]; then
+                    [[ "${DEP_OUT}" == /* ]] && DEP_OUT="0${DEP_OUT}"
+                    DEPLOY_PARTS+=("${dep}=${DEP_OUT}")
+                  else
+                    DEPLOY_PARTS+=("${dep}=absent")
+                  fi
+                done
+                AKS_DEPLOY="${DEPLOY_PARTS[*]}"
+
+                LB_EP="$( (kubectl -n "${K8S_NS}" get ingress -o json 2>/dev/null || echo '{"items":[]}') | jq -r '[.items[].status.loadBalancer.ingress[]? | (.ip // .hostname // empty)] | map(select(length > 0)) | .[0] // empty')"
+                if [[ -z "${LB_EP}" ]]; then
+                  LB_EP="$( (kubectl -n "${K8S_NS}" get svc -o json 2>/dev/null || echo '{"items":[]}') | jq -r '[.items[] | select(.spec.type == "LoadBalancer") | .status.loadBalancer.ingress[]? | (.ip // .hostname // empty)] | map(select(length > 0)) | .[0] // empty')"
+                fi
+                AKS_LB="${LB_EP:-none}"
+              else
+                AKS_NODES="⚠️ kubectl auth failed"
+              fi
+            fi
+
+            # ACR
+            ACR_JSON="$(az acr list --resource-group "${AZURE_RG}" -o json 2>/dev/null || echo '[]')"
+            ACR_NAME="$(jq -r '.[0].name // empty' <<< "${ACR_JSON}")"
+            if [[ -n "${ACR_NAME}" ]]; then
+              ACR_SERVER="$(jq -r '.[0].loginServer // empty' <<< "${ACR_JSON}")"
+              ACR_SKU="$(jq -r '.[0].sku.name // "unknown"' <<< "${ACR_JSON}")"
+              ACR_REPOS="$(az acr repository list --name "${ACR_NAME}" -o tsv 2>/dev/null | tr '\n' ',' | sed 's/,$//' || true)"
+              ACR_STATUS="✅ \`${ACR_SERVER}\` (${ACR_SKU}; repos: ${ACR_REPOS:-empty})"
+            fi
+
+            # Azure PostgreSQL Flexible Server
+            PG_JSON="$(az postgres flexible-server list --resource-group "${AZURE_RG}" -o json 2>/dev/null || echo '[]')"
+            PG_NAME="$(jq -r '.[0].name // empty' <<< "${PG_JSON}")"
+            if [[ -n "${PG_NAME}" ]]; then
+              PG_HOST="$(jq -r '.[0].fullyQualifiedDomainName // empty' <<< "${PG_JSON}")"
+              PG_STATE="$(jq -r '.[0].state // "unknown"' <<< "${PG_JSON}")"
+              PG_SKU="$(jq -r '.[0].sku.name // "unknown"' <<< "${PG_JSON}")"
+              PG_VER="$(jq -r '.[0].version // "unknown"' <<< "${PG_JSON}")"
+              PG_STATUS="✅ ${PG_STATE} (PG ${PG_VER}, \`${PG_SKU}\`)"
+
+              if [[ "${PG_STATE}" == "Ready" && -n "${PGPASSWORD:-}" ]]; then
+                RUNNER_IP="$(curl -fsS --max-time 10 https://checkip.amazonaws.com | tr -d '[:space:]' || true)"
+                if [[ -n "${RUNNER_IP}" ]] && az postgres flexible-server firewall-rule create \
+                  --resource-group "${AZURE_RG}" \
+                  --server-name "${PG_NAME}" \
+                  --name "${FW_RULE_NAME}" \
+                  --start-ip-address "${RUNNER_IP}" \
+                  --end-ip-address "${RUNNER_IP}" >/dev/null 2>&1; then
+                  FW_CREATED="true"
+                  AZ_CONN="host=${PG_HOST} port=5432 dbname=${DB_NAME} user=${DB_USER} sslmode=require"
+                  CONNECTED="false"
+                  for _ in 1 2 3 4; do
+                    if psql "${AZ_CONN}" -tAc "SELECT 1;" >/dev/null 2>&1; then
+                      CONNECTED="true"
+                      break
+                    fi
+                    sleep 4
+                  done
+
+                  if [[ "${CONNECTED}" == "true" ]]; then
+                    PG_WAL="$(psql "${AZ_CONN}" -tAc "SHOW wal_level;" | tr -d '[:space:]')"
+                    PG_RO="$(psql "${AZ_CONN}" -tAc "SHOW default_transaction_read_only;" | tr -d '[:space:]')"
+                    PG_REPL_ROLE="$(psql "${AZ_CONN}" -v db_user="${DB_USER}" -tA <<< "SELECT rolreplication FROM pg_roles WHERE rolname = :'db_user';" | tr -d '[:space:]')"
+                    PUB_CNT="$(psql "${AZ_CONN}" -tAc "SELECT count(*) FROM pg_publication WHERE pubname = 'medcloud_pub';" | tr -d '[:space:]')"
+                    if [[ "${PUB_CNT}" == "1" ]]; then PG_PUB="✅ medcloud_pub"; else PG_PUB="❌ missing"; fi
+                    PG_SLOT="$(psql "${AZ_CONN}" -tAc "SELECT coalesce((SELECT CASE WHEN active THEN 'active' ELSE 'inactive' END || ' (lag=' || coalesce(pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)), 'n/a') || ')' FROM pg_replication_slots WHERE slot_name = 'medcloud_sub'), 'missing');")"
+
+                    ROW_PARTS=()
+                    for tbl in doctors patients appointments; do
+                      if [[ "$(psql "${AZ_CONN}" -tAc "SELECT to_regclass('public.${tbl}') IS NOT NULL;" | tr -d '[:space:]')" == "t" ]]; then
+                        ROW_PARTS+=("${tbl}=$(psql "${AZ_CONN}" -tAc "SELECT count(*) FROM public.${tbl};" | tr -d '[:space:]')")
+                      else
+                        ROW_PARTS+=("${tbl}=missing")
+                      fi
+                    done
+                    PG_ROWS="${ROW_PARTS[*]}"
+                  else
+                    PG_WAL="⚠️ psql unreachable"
+                  fi
+                else
+                  PG_WAL="⚠️ temp FW rule failed"
+                fi
+              fi
+            fi
+          fi
+
+          {
+            echo "rg_status=${RG_STATUS}"
+            echo "aks_status=${AKS_STATUS}"
+            echo "aks_nodes=${AKS_NODES}"
+            echo "aks_deploy=${AKS_DEPLOY}"
+            echo "aks_lb=${AKS_LB}"
+            echo "acr_status=${ACR_STATUS}"
+            echo "pg_status=${PG_STATUS}"
+            echo "pg_name=${PG_NAME}"
+            echo "pg_host=${PG_HOST}"
+            echo "pg_wal=${PG_WAL}"
+            echo "pg_ro=${PG_RO}"
+            echo "pg_repl_role=${PG_REPL_ROLE}"
+            echo "pg_pub=${PG_PUB}"
+            echo "pg_slot=${PG_SLOT}"
+            echo "pg_rows=${PG_ROWS}"
+            echo "fw_created=${FW_CREATED}"
+          } >> "$GITHUB_OUTPUT"
+
+      # ------------------------------------------------------------------------
+      # 2. Inspect AWS Secondary (eu-south-2) & FinOps NAT Gateway Check
+      # ------------------------------------------------------------------------
+      - name: Inspect AWS Secondary (EKS, ECR, RDS, FinOps)
+        id: aws
+        shell: bash
+        env:
+          AWS_LOGIN_OUTCOME: ${{ steps.aws_login.outcome }}
+        run: |
+          set -euo pipefail
+
+          EKS_STATUS="⚪ Not provisioned"
+          EKS_NODES="n/a"
+          EKS_DEPLOY="n/a"
+          EKS_LB="none"
+          ECR_STATUS="⚪ Not provisioned"
+          RDS_STATUS="⚪ Not provisioned"
+          RDS_HOST="n/a"
+          RDS_WAL="n/a"
+          RDS_SUB="n/a"
+          RDS_WORKER="n/a"
+          RDS_ROWS="n/a"
+          NAT_STATUS="n/a"
+
+          if [[ "${AWS_LOGIN_OUTCOME}" != "success" ]]; then
+            EKS_STATUS="❌ OIDC login failed"
+            ECR_STATUS="❌ Unreachable"
+            RDS_STATUS="❌ Unreachable"
+            NAT_STATUS="❌ Unreachable"
+          else
+            # EKS
+            EKS_JSON="$(aws eks describe-cluster --region "${AWS_REGION}" --name "${EKS_CLUSTER}" --query cluster --output json 2>/dev/null || true)"
+            if [[ -n "${EKS_JSON}" ]]; then
+              EKS_STATE="$(jq -r '.status // "unknown"' <<< "${EKS_JSON}")"
+              EKS_VER="$(jq -r '.version // "unknown"' <<< "${EKS_JSON}")"
+              EKS_STATUS="✅ ${EKS_STATE} (K8s \`${EKS_VER}\`)"
+
+              if timeout 20 aws eks update-kubeconfig --region "${AWS_REGION}" --name "${EKS_CLUSTER}" >/dev/null 2>&1; then
+                TOTAL_N="$(kubectl get nodes --no-headers 2>/dev/null | wc -l | tr -d '[:space:]')"
+                READY_N="$(kubectl get nodes --no-headers 2>/dev/null | awk '$2 ~ /^Ready/ {c++} END {print c+0}')"
+                EKS_NODES="${READY_N}/${TOTAL_N} Ready"
+
+                DEPLOY_PARTS=()
+                for dep in medcloud-api medcloud-web; do
+                  DEP_OUT="$(kubectl -n "${K8S_NS}" get deployment "${dep}" -o jsonpath='{.status.readyReplicas}/{.spec.replicas}' 2>/dev/null || true)"
+                  if [[ -n "${DEP_OUT}" ]]; then
+                    [[ "${DEP_OUT}" == /* ]] && DEP_OUT="0${DEP_OUT}"
+                    DEPLOY_PARTS+=("${dep}=${DEP_OUT}")
+                  else
+                    DEPLOY_PARTS+=("${dep}=absent")
+                  fi
+                done
+                EKS_DEPLOY="${DEPLOY_PARTS[*]}"
+
+                LB_EP="$( (kubectl -n "${K8S_NS}" get ingress -o json 2>/dev/null || echo '{"items":[]}') | jq -r '[.items[].status.loadBalancer.ingress[]? | (.hostname // .ip // empty)] | map(select(length > 0)) | .[0] // empty')"
+                if [[ -z "${LB_EP}" ]]; then
+                  LB_EP="$( (kubectl -n "${K8S_NS}" get svc -o json 2>/dev/null || echo '{"items":[]}') | jq -r '[.items[] | select(.spec.type == "LoadBalancer") | .status.loadBalancer.ingress[]? | (.hostname // .ip // empty)] | map(select(length > 0)) | .[0] // empty')"
+                fi
+                EKS_LB="${LB_EP:-none}"
+              else
+                EKS_NODES="⚠️ kubectl auth failed"
+              fi
+            fi
+
+            # ECR
+            ECR_PARTS=()
+            for repo in medcloud-api medcloud-web; do
+              if aws ecr describe-repositories --region "${AWS_REGION}" --repository-names "${repo}" >/dev/null 2>&1; then
+                IMG_CNT="$(aws ecr list-images --region "${AWS_REGION}" --repository-name "${repo}" --query 'length(imageIds)' --output text 2>/dev/null || echo "?")"
+                ECR_PARTS+=("\`${repo}\` (${IMG_CNT} imgs)")
+              fi
+            done
+            if [[ "${#ECR_PARTS[@]}" -gt 0 ]]; then
+              ECR_STATUS="✅ ${ECR_PARTS[*]}"
+            fi
+
+            # RDS PostgreSQL
+            RDS_JSON="$(aws rds describe-db-instances --region "${AWS_REGION}" --db-instance-identifier "${RDS_ID}" --query 'DBInstances[0]' --output json 2>/dev/null || true)"
+            if [[ -n "${RDS_JSON}" && "${RDS_JSON}" != "null" ]]; then
+              RDS_STATE="$(jq -r '.DBInstanceStatus // "unknown"' <<< "${RDS_JSON}")"
+              RDS_CLASS="$(jq -r '.DBInstanceClass // "unknown"' <<< "${RDS_JSON}")"
+              RDS_VER="$(jq -r '.EngineVersion // "unknown"' <<< "${RDS_JSON}")"
+              RDS_PG_APPLY="$(jq -r '.DBParameterGroups[0].ParameterApplyStatus // "unknown"' <<< "${RDS_JSON}")"
+              RDS_HOST="$(jq -r '.Endpoint.Address // "n/a"' <<< "${RDS_JSON}")"
+              RDS_STATUS="✅ ${RDS_STATE} (PG ${RDS_VER}, \`${RDS_CLASS}\`, pg=\`${RDS_PG_APPLY}\`)"
+
+              if [[ "${RDS_STATE}" == "available" && "${RDS_HOST}" != "n/a" && -n "${PGPASSWORD:-}" ]]; then
+                AWS_CONN="host=${RDS_HOST} port=5432 dbname=${DB_NAME} user=${DB_USER} sslmode=require"
+                if psql "${AWS_CONN}" -tAc "SELECT 1;" >/dev/null 2>&1; then
+                  RDS_WAL="$(psql "${AWS_CONN}" -tAc "SHOW wal_level;" | tr -d '[:space:]')"
+                  SUB_INFO="$(psql "${AWS_CONN}" -tAc "SELECT coalesce((SELECT CASE WHEN subenabled THEN 'enabled' ELSE 'disabled' END || ' -> ' || coalesce((regexp_match(subconninfo, 'host=([^[:space:]]+)'))[1], '?') FROM pg_subscription WHERE subname = 'medcloud_sub' LIMIT 1), 'missing');")"
+                  if [[ "${SUB_INFO}" == enabled* ]]; then
+                    RDS_SUB="✅ ${SUB_INFO}"
+                  elif [[ "${SUB_INFO}" == disabled* ]]; then
+                    RDS_SUB="🟡 ${SUB_INFO}"
+                  else
+                    RDS_SUB="❌ ${SUB_INFO}"
+                  fi
+
+                  SUB_PID="$(psql "${AWS_CONN}" -tAc "SELECT coalesce((SELECT pid::text FROM pg_stat_subscription WHERE subname = 'medcloud_sub' AND relid IS NULL LIMIT 1), '');" | tr -d '[:space:]')"
+                  SUB_LSN="$(psql "${AWS_CONN}" -tAc "SELECT coalesce((SELECT coalesce(latest_end_lsn::text, 'none') FROM pg_stat_subscription WHERE subname = 'medcloud_sub' AND relid IS NULL LIMIT 1), 'n/a');" | tr -d '[:space:]')"
+                  if [[ -n "${SUB_PID}" ]]; then
+                    RDS_WORKER="✅ Running (PID ${SUB_PID}, LSN ${SUB_LSN})"
+                  else
+                    RDS_WORKER="❌ Not running"
+                  fi
+
+                  ROW_PARTS=()
+                  for tbl in doctors patients appointments; do
+                    if [[ "$(psql "${AWS_CONN}" -tAc "SELECT to_regclass('public.${tbl}') IS NOT NULL;" | tr -d '[:space:]')" == "t" ]]; then
+                      ROW_PARTS+=("${tbl}=$(psql "${AWS_CONN}" -tAc "SELECT count(*) FROM public.${tbl};" | tr -d '[:space:]')")
+                    else
+                      ROW_PARTS+=("${tbl}=missing")
+                    fi
+                  done
+                  RDS_ROWS="${ROW_PARTS[*]}"
+                else
+                  RDS_WAL="⚠️ psql unreachable"
+                fi
+              fi
+            fi
+
+            # FinOps: verify 0 AWS NAT Gateways in eu-south-2 (~$32/mo saved)
+            NAT_COUNT="$(aws ec2 describe-nat-gateways \
+              --region "${AWS_REGION}" \
+              --filter "Name=state,Values=pending,available,deleting" \
+              --query 'length(NatGateways)' \
+              --output text 2>/dev/null || echo "error")"
+            if [[ "${NAT_COUNT}" == "0" ]]; then
+              NAT_STATUS="✅ 0 active (FinOps compliant — ~\$32/mo saved)"
+            elif [[ "${NAT_COUNT}" == "error" ]]; then
+              NAT_STATUS="⚠️ Could not query NAT Gateways"
+            else
+              NAT_STATUS="⚠️ ${NAT_COUNT} active NAT Gateway(s) found!"
+            fi
+          fi
+
+          {
+            echo "eks_status=${EKS_STATUS}"
+            echo "eks_nodes=${EKS_NODES}"
+            echo "eks_deploy=${EKS_DEPLOY}"
+            echo "eks_lb=${EKS_LB}"
+            echo "ecr_status=${ECR_STATUS}"
+            echo "rds_status=${RDS_STATUS}"
+            echo "rds_host=${RDS_HOST}"
+            echo "rds_wal=${RDS_WAL}"
+            echo "rds_sub=${RDS_SUB}"
+            echo "rds_worker=${RDS_WORKER}"
+            echo "rds_rows=${RDS_ROWS}"
+            echo "nat_status=${NAT_STATUS}"
+          } >> "$GITHUB_OUTPUT"
+
+      # ------------------------------------------------------------------------
+      # 3. Inspect Cloudflare DNS & Live /healthz Probe
+      # ------------------------------------------------------------------------
+      - name: Inspect Cloudflare DNS & Live Health Endpoint
+        id: dns
+        shell: bash
+        env:
+          AKS_LB: ${{ steps.azure.outputs.aks_lb }}
+          EKS_LB: ${{ steps.aws.outputs.eks_lb }}
+        run: |
+          set -euo pipefail
+          CF_RECORD_STATUS="⚪ Not configured"
+          ACTIVE_CLOUD="unknown"
+          HEALTH_STATUS="n/a"
+
+          if [[ -n "${CF_ZONE_ID:-}" && -n "${CF_RECORD_ID:-}" && -n "${CF_API_TOKEN:-}" ]]; then
+            RESP="$(printf 'header = "Authorization: Bearer %s"\n' "${CF_API_TOKEN}" | \
+              curl -sS -K - "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/dns_records/${CF_RECORD_ID}" || true)"
+            if [[ "$(jq -r '.success // false' <<< "${RESP}" 2>/dev/null || echo false)" == "true" ]]; then
+              REC_TYPE="$(jq -r '.result.type // "?"' <<< "${RESP}")"
+              REC_CONTENT="$(jq -r '.result.content // "?"' <<< "${RESP}")"
+              REC_PROXIED="$(jq -r '.result.proxied // false' <<< "${RESP}")"
+              CF_RECORD_STATUS="✅ \`${REC_TYPE}\` -> \`${REC_CONTENT}\` (proxied=\`${REC_PROXIED}\`)"
+
+              if [[ "${AKS_LB}" != "none" && "${REC_CONTENT}" == "${AKS_LB}" ]]; then
+                ACTIVE_CLOUD="Azure Primary (\`${AZURE_LOCATION}\`)"
+              elif [[ "${EKS_LB}" != "none" && "${REC_CONTENT}" == "${EKS_LB}" ]]; then
+                ACTIVE_CLOUD="AWS Standby (\`${AWS_REGION}\`)"
+              else
+                ACTIVE_CLOUD="Other / Pending app LB sync"
+              fi
+            else
+              CF_RECORD_STATUS="❌ Cloudflare API query failed"
+            fi
+          fi
+
+          if [[ -n "${CF_RECORD_NAME:-}" ]]; then
+            HDR_FILE="$(mktemp)"
+            HTTP_CODE="$(curl -sS -m 5 -D "${HDR_FILE}" -o /dev/null -w '%{http_code}' "https://${CF_RECORD_NAME}/healthz" 2>/dev/null || true)"
+            HTTP_CODE="${HTTP_CODE:-000}"
+            SERVED_BY="$(grep -i '^x-served-by:' "${HDR_FILE}" | tail -n 1 | cut -d':' -f2- | tr -d '\r' | xargs || true)"
+            rm -f "${HDR_FILE}"
+            if [[ "${HTTP_CODE}" == "200" ]]; then
+              HEALTH_STATUS="✅ HTTP 200 (X-Served-By: \`${SERVED_BY:-not-set}\`)"
+            else
+              HEALTH_STATUS="⚪ HTTP ${HTTP_CODE} (app not live or unreachable)"
+            fi
+          fi
+
+          {
+            echo "cf_record_status=${CF_RECORD_STATUS}"
+            echo "active_cloud=${ACTIVE_CLOUD}"
+            echo "health_status=${HEALTH_STATUS}"
+          } >> "$GITHUB_OUTPUT"
+
+      # ------------------------------------------------------------------------
+      # 4. Write Unified Job Summary Dashboard
+      # ------------------------------------------------------------------------
+      - name: Write Multi-Cloud Status Dashboard
+        if: always()
+        shell: bash
+        env:
+          TS: ${{ steps.init.outputs.timestamp }}
+          AZ_RG_STATUS: ${{ steps.azure.outputs.rg_status }}
+          AZ_AKS_STATUS: ${{ steps.azure.outputs.aks_status }}
+          AZ_AKS_NODES: ${{ steps.azure.outputs.aks_nodes }}
+          AZ_AKS_DEPLOY: ${{ steps.azure.outputs.aks_deploy }}
+          AZ_AKS_LB: ${{ steps.azure.outputs.aks_lb }}
+          AZ_ACR_STATUS: ${{ steps.azure.outputs.acr_status }}
+          AZ_PG_STATUS: ${{ steps.azure.outputs.pg_status }}
+          AZ_PG_HOST: ${{ steps.azure.outputs.pg_host }}
+          AZ_PG_WAL: ${{ steps.azure.outputs.pg_wal }}
+          AZ_PG_RO: ${{ steps.azure.outputs.pg_ro }}
+          AZ_PG_REPL_ROLE: ${{ steps.azure.outputs.pg_repl_role }}
+          AZ_PG_PUB: ${{ steps.azure.outputs.pg_pub }}
+          AZ_PG_SLOT: ${{ steps.azure.outputs.pg_slot }}
+          AZ_PG_ROWS: ${{ steps.azure.outputs.pg_rows }}
+          AWS_EKS_STATUS: ${{ steps.aws.outputs.eks_status }}
+          AWS_EKS_NODES: ${{ steps.aws.outputs.eks_nodes }}
+          AWS_EKS_DEPLOY: ${{ steps.aws.outputs.eks_deploy }}
+          AWS_EKS_LB: ${{ steps.aws.outputs.eks_lb }}
+          AWS_ECR_STATUS: ${{ steps.aws.outputs.ecr_status }}
+          AWS_RDS_STATUS: ${{ steps.aws.outputs.rds_status }}
+          AWS_RDS_HOST: ${{ steps.aws.outputs.rds_host }}
+          AWS_RDS_WAL: ${{ steps.aws.outputs.rds_wal }}
+          AWS_RDS_SUB: ${{ steps.aws.outputs.rds_sub }}
+          AWS_RDS_WORKER: ${{ steps.aws.outputs.rds_worker }}
+          AWS_RDS_ROWS: ${{ steps.aws.outputs.rds_rows }}
+          AWS_NAT_STATUS: ${{ steps.aws.outputs.nat_status }}
+          CF_RECORD_STATUS: ${{ steps.dns.outputs.cf_record_status }}
+          ACTIVE_CLOUD: ${{ steps.dns.outputs.active_cloud }}
+          HEALTH_STATUS: ${{ steps.dns.outputs.health_status }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## MedCloud Multi-Cloud Infrastructure Status"
+            echo "_Snapshot captured at \`${TS}\` (read-only)_"
+            echo ""
+            echo "### 1. Global Traffic & DNS (Cloudflare — ADR-005)"
+            echo "| Check | Status |"
+            echo "| :--- | :--- |"
+            echo "| DNS Record (\`${CF_RECORD_NAME:-unset}\`) | ${CF_RECORD_STATUS} |"
+            echo "| Active Target | ${ACTIVE_CLOUD} |"
+            echo "| Live Probe (\`/healthz\`) | ${HEALTH_STATUS} |"
+            echo ""
+            echo "### 2. Compute & Container Registries"
+            echo "| Component | Azure Primary (\`${AZURE_LOCATION}\`) | AWS Standby (\`${AWS_REGION}\`) |"
+            echo "| :--- | :--- | :--- |"
+            echo "| Resource Group / VPC | ${AZ_RG_STATUS} | Region \`${AWS_REGION}\` |"
+            echo "| Kubernetes Cluster | ${AZ_AKS_STATUS} | ${AWS_EKS_STATUS} |"
+            echo "| Worker Nodes | ${AZ_AKS_NODES} | ${AWS_EKS_NODES} |"
+            echo "| \`${K8S_NS}\` Deployments | \`${AZ_AKS_DEPLOY}\` | \`${AWS_EKS_DEPLOY}\` |"
+            echo "| LoadBalancer Endpoint | \`${AZ_AKS_LB}\` | \`${AWS_EKS_LB}\` |"
+            echo "| Container Registry (ADR-006) | ${AZ_ACR_STATUS} | ${AWS_ECR_STATUS} |"
+            echo ""
+            echo "### 3. Databases & PostgreSQL 16 Logical Replication (ADR-003)"
+            echo "| Check | Azure Publisher | AWS Subscriber |"
+            echo "| :--- | :--- | :--- |"
+            echo "| Instance | ${AZ_PG_STATUS} | ${AWS_RDS_STATUS} |"
+            echo "| Endpoint | \`${AZ_PG_HOST}\` | \`${AWS_RDS_HOST}\` |"
+            echo "| \`wal_level\` | \`${AZ_PG_WAL}\` | \`${AWS_RDS_WAL}\` |"
+            echo "| Write Mode / Role | read_only=\`${AZ_PG_RO}\`, rolreplication=\`${AZ_PG_REPL_ROLE}\` | Apply worker: ${AWS_RDS_WORKER} |"
+            echo "| Pub / Sub | ${AZ_PG_PUB} (slot: \`${AZ_PG_SLOT}\`) | ${AWS_RDS_SUB} |"
+            echo "| App Tables (rows) | \`${AZ_PG_ROWS}\` | \`${AWS_RDS_ROWS}\` |"
+            echo ""
+            echo "### 4. FinOps & Data Sovereignty Guardrails (ADR-002 / ADR-004)"
+            echo "| Guardrail | Status |"
+            echo "| :--- | :--- |"
+            echo "| Spanish Regions (GDPR / LOPDGDD) | Azure \`${AZURE_LOCATION}\` + AWS \`${AWS_REGION}\` |"
+            echo "| AWS NAT Gateways (must be 0) | ${AWS_NAT_STATUS} |"
+            echo "| Authentication Mode | Passwordless OIDC (Azure + AWS) |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ------------------------------------------------------------------------
+      # 5. Cleanup Temporary Azure Firewall Rule
+      # ------------------------------------------------------------------------
+      - name: Remove temporary Azure firewall rule
+        if: always() && steps.azure.outputs.fw_created == 'true'
+        shell: bash
+        env:
+          AZ_PG_NAME: ${{ steps.azure.outputs.pg_name }}
+          FW_RULE_NAME: ${{ steps.init.outputs.fw_rule_name }}
+        run: |
+          az postgres flexible-server firewall-rule delete \
+            --resource-group "${AZURE_RG}" \
+            --server-name "${AZ_PG_NAME}" \
+            --name "${FW_RULE_NAME}" \
+            --yes >/dev/null || true
