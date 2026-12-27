@@ -1,0 +1,768 @@
+name: "DR Failover: Fence Azure & Promote AWS"
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "DR operation to execute"
+        required: true
+        default: "failover"
+        type: choice
+        options:
+          - failover
+          - sync-primary
+          - failback
+      dry_run:
+        description: "Inspect endpoints & state without mutating Azure, AWS, or Cloudflare"
+        required: false
+        default: false
+        type: boolean
+      proxied:
+        description: "Proxy app DNS record through Cloudflare edge (instant cutover + free HTTPS)"
+        required: false
+        default: true
+        type: boolean
+      skip_azure_fence:
+        description: "Skip Azure fencing during failover (use if Azure APIs are completely unreachable)"
+        required: false
+        default: false
+        type: boolean
+      reenable_replication:
+        description: "Failback only: re-enable medcloud_sub on AWS RDS after switching back to Azure"
+        required: false
+        default: false
+        type: boolean
+      k8s_namespace:
+        description: "Kubernetes namespace hosting MedCloud workloads"
+        required: false
+        default: "medcloud"
+        type: string
+      k8s_endpoint_name:
+        description: "Optional Ingress or LoadBalancer Service name (auto-discovered if empty)"
+        required: false
+        default: ""
+        type: string
+      dns_target_override:
+        description: "Optional explicit IPv4 or hostname override for Cloudflare DNS update"
+        required: false
+        default: ""
+        type: string
+      azure_resource_group:
+        description: "Azure Resource Group hosting AKS and PostgreSQL"
+        required: false
+        default: "rg-medcloud-azure-primary"
+        type: string
+      aks_cluster_name:
+        description: "Azure AKS cluster name"
+        required: false
+        default: "aks-medcloud-primary"
+        type: string
+      eks_cluster_name:
+        description: "AWS EKS cluster name"
+        required: false
+        default: "eks-medcloud-secondary"
+        type: string
+      rds_instance_id:
+        description: "AWS RDS instance identifier"
+        required: false
+        default: "rds-medcloud-secondary"
+        type: string
+      db_name:
+        description: "PostgreSQL database name"
+        required: false
+        default: "medcloud"
+        type: string
+      db_user:
+        description: "PostgreSQL administrator username"
+        required: false
+        default: "pgadmin"
+        type: string
+
+  repository_dispatch:
+    types:
+      - azure-health-alert
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: dr-failover
+  cancel-in-progress: false
+
+env:
+  PGCONNECT_TIMEOUT: "10"
+
+jobs:
+  dr:
+    name: "DR (${{ github.event_name == 'repository_dispatch' && 'failover' || inputs.action }})"
+    runs-on: ubuntu-latest
+    env:
+      ACTION: ${{ github.event_name == 'repository_dispatch' && 'failover' || inputs.action }}
+      DRY_RUN: ${{ github.event_name == 'repository_dispatch' && 'false' || format('{0}', inputs.dry_run) }}
+      CF_PROXIED: ${{ github.event_name == 'repository_dispatch' && 'true' || format('{0}', inputs.proxied) }}
+      SKIP_AZURE_FENCE: ${{ github.event_name == 'repository_dispatch' && 'false' || format('{0}', inputs.skip_azure_fence) }}
+      REENABLE_REPLICATION: ${{ github.event_name == 'repository_dispatch' && 'false' || format('{0}', inputs.reenable_replication) }}
+      K8S_NS: ${{ github.event_name == 'repository_dispatch' && 'medcloud' || inputs.k8s_namespace }}
+      K8S_ENDPOINT_NAME: ${{ inputs.k8s_endpoint_name || '' }}
+      DNS_TARGET_OVERRIDE: ${{ inputs.dns_target_override || '' }}
+      AZURE_RG: ${{ github.event_name == 'repository_dispatch' && 'rg-medcloud-azure-primary' || inputs.azure_resource_group }}
+      AKS_CLUSTER: ${{ github.event_name == 'repository_dispatch' && 'aks-medcloud-primary' || inputs.aks_cluster_name }}
+      EKS_CLUSTER: ${{ github.event_name == 'repository_dispatch' && 'eks-medcloud-secondary' || inputs.eks_cluster_name }}
+      RDS_ID: ${{ github.event_name == 'repository_dispatch' && 'rds-medcloud-secondary' || inputs.rds_instance_id }}
+      DB_NAME: ${{ github.event_name == 'repository_dispatch' && 'medcloud' || inputs.db_name }}
+      DB_USER: ${{ github.event_name == 'repository_dispatch' && 'pgadmin' || inputs.db_user }}
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      CF_ZONE_ID: ${{ vars.CF_ZONE_ID }}
+      CF_RECORD_ID: ${{ vars.CF_RECORD_ID }}
+      CF_RECORD_NAME: ${{ vars.CF_RECORD_NAME }}
+      CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+      PGPASSWORD: ${{ secrets.DB_PASSWORD }}
+
+    steps:
+      - name: Record start timestamp & validate inputs
+        id: init
+        shell: bash
+        run: |
+          set -euo pipefail
+          START_EPOCH="$(date -u +%s)"
+          START_ISO="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "start_epoch=${START_EPOCH}" >> "$GITHUB_OUTPUT"
+          echo "start_iso=${START_ISO}" >> "$GITHUB_OUTPUT"
+          echo "fw_rule_name=temp-dr-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+
+          for var_name in CF_ZONE_ID CF_RECORD_ID CF_RECORD_NAME CF_API_TOKEN; do
+            if [[ -z "${!var_name:-}" ]]; then
+              echo "ERROR: Required Cloudflare config '${var_name}' is missing. Run ./scripts/bootstrap-cloudflare.sh first." >&2
+              exit 1
+            fi
+          done
+
+          if [[ "${ACTION}" != "sync-primary" && -z "${PGPASSWORD:-}" ]]; then
+            echo "ERROR: DB_PASSWORD secret is missing or empty." >&2
+            exit 1
+          fi
+
+          echo "Starting DR action='${ACTION}' (dry_run=${DRY_RUN}, proxied=${CF_PROXIED}) at ${START_ISO}"
+
+      # Best-effort Azure login so a live Azure control-plane outage never blocks AWS promotion
+      - name: Azure Login (OIDC)
+        id: az_login
+        continue-on-error: true
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Verify Azure Login for primary-targeted actions
+        if: env.ACTION != 'failover'
+        shell: bash
+        env:
+          AZ_LOGIN_OUTCOME: ${{ steps.az_login.outcome }}
+        run: |
+          if [[ "${AZ_LOGIN_OUTCOME}" != "success" ]]; then
+            echo "ERROR: Azure OIDC login failed — cannot execute '${ACTION}'." >&2
+            exit 1
+          fi
+
+      - name: Configure AWS Credentials (OIDC)
+        if: env.ACTION != 'sync-primary'
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Ensure psql & kubectl are available
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${ACTION}" != "sync-primary" ]] && ! command -v psql >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client >/dev/null
+          fi
+          command -v kubectl >/dev/null 2>&1 || {
+            echo "ERROR: kubectl is not installed on runner." >&2
+            exit 1
+          }
+          command -v jq >/dev/null 2>&1 || {
+            echo "ERROR: jq is not installed on runner." >&2
+            exit 1
+          }
+
+      - name: Inspect current Cloudflare DNS record
+        id: cf_before
+        shell: bash
+        run: |
+          set -euo pipefail
+          RESP="$(printf 'header = "Authorization: Bearer %s"\n' "${CF_API_TOKEN}" | \
+            curl -sS -K - "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/dns_records/${CF_RECORD_ID}")"
+          if [[ "$(jq -r '.success // false' <<< "${RESP}" 2>/dev/null || echo false)" != "true" ]]; then
+            echo "ERROR: Failed to read Cloudflare DNS record '${CF_RECORD_ID}'." >&2
+            jq '{success, errors, messages}' <<< "${RESP}" >&2 || printf '%s\n' "${RESP}" >&2
+            exit 1
+          fi
+          CUR_TYPE="$(jq -r '.result.type // "unknown"' <<< "${RESP}")"
+          CUR_CONTENT="$(jq -r '.result.content // "unknown"' <<< "${RESP}")"
+          CUR_PROXIED="$(jq -r '.result.proxied // false' <<< "${RESP}")"
+          {
+            echo "type=${CUR_TYPE}"
+            echo "content=${CUR_CONTENT}"
+            echo "proxied=${CUR_PROXIED}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Current DNS: ${CF_RECORD_NAME} -> ${CUR_TYPE} ${CUR_CONTENT} (proxied=${CUR_PROXIED})"
+
+      # ------------------------------------------------------------------------
+      # Stage 1 (failover): Split-Brain Fencing on Azure (best-effort, bounded)
+      # ------------------------------------------------------------------------
+      - name: Stage 1 — Fence Azure Primary (best-effort)
+        id: fence_azure
+        if: env.ACTION == 'failover'
+        shell: bash
+        env:
+          AZ_LOGIN_OUTCOME: ${{ steps.az_login.outcome }}
+          FW_RULE_NAME: ${{ steps.init.outputs.fw_rule_name }}
+        run: |
+          set -euo pipefail
+          AKS_STATUS="skipped"
+          DB_STATUS="skipped"
+          AZ_PG_NAME=""
+          FW_CREATED="false"
+
+          if [[ "${SKIP_AZURE_FENCE}" == "true" ]]; then
+            AKS_STATUS="skipped (skip_azure_fence=true)"
+            DB_STATUS="skipped (skip_azure_fence=true)"
+          elif [[ "${AZ_LOGIN_OUTCOME}" != "success" ]]; then
+            AKS_STATUS="unreachable (Azure OIDC login failed)"
+            DB_STATUS="unreachable (Azure OIDC login failed)"
+          else
+            # 1a. Scale AKS deployments to 0 (bounded timeout so dead Azure cannot stall RTO)
+            if timeout 20 az aks get-credentials \
+              --resource-group "${AZURE_RG}" \
+              --name "${AKS_CLUSTER}" \
+              --overwrite-existing >/dev/null 2>&1; then
+              if [[ "${DRY_RUN}" == "true" ]]; then
+                AKS_STATUS="dry-run (would scale medcloud-api & medcloud-web to 0)"
+              else
+                if timeout 15 kubectl -n "${K8S_NS}" scale deployment medcloud-api medcloud-web --replicas=0 >/dev/null 2>&1; then
+                  AKS_STATUS="fenced (replicas=0)"
+                else
+                  AKS_STATUS="warning (deployments not found or scale failed)"
+                fi
+              fi
+            else
+              AKS_STATUS="unreachable (AKS API timeout/error)"
+            fi
+
+            # 1b. Set Azure PostgreSQL read-only (best-effort)
+            AZ_PG_JSON="$(timeout 15 az postgres flexible-server list --resource-group "${AZURE_RG}" -o json 2>/dev/null || echo '[]')"
+            AZ_PG_NAME="$(jq -r '.[0].name // empty' <<< "${AZ_PG_JSON}")"
+            AZ_PG_HOST="$(jq -r '.[0].fullyQualifiedDomainName // empty' <<< "${AZ_PG_JSON}")"
+            if [[ -n "${AZ_PG_NAME}" && -n "${AZ_PG_HOST}" ]]; then
+              if [[ "${DRY_RUN}" == "true" ]]; then
+                DB_STATUS="dry-run (would set ${AZ_PG_HOST} read-only)"
+              else
+                RUNNER_IP="$(curl -fsS --max-time 5 https://checkip.amazonaws.com | tr -d '[:space:]' || true)"
+                if [[ -n "${RUNNER_IP}" ]] && timeout 20 az postgres flexible-server firewall-rule create \
+                  --resource-group "${AZURE_RG}" \
+                  --server-name "${AZ_PG_NAME}" \
+                  --name "${FW_RULE_NAME}" \
+                  --start-ip-address "${RUNNER_IP}" \
+                  --end-ip-address "${RUNNER_IP}" >/dev/null 2>&1; then
+                  FW_CREATED="true"
+                  AZ_CONN="host=${AZ_PG_HOST} port=5432 dbname=${DB_NAME} user=${DB_USER} sslmode=require"
+                  FENCED_DB="false"
+                  for _ in 1 2 3; do
+                    if psql "${AZ_CONN}" -v ON_ERROR_STOP=1 -v db_name="${DB_NAME}" \
+                      <<< 'ALTER DATABASE :"db_name" SET default_transaction_read_only = on;' >/dev/null 2>&1; then
+                      FENCED_DB="true"
+                      break
+                    fi
+                    sleep 2
+                  done
+                  if [[ "${FENCED_DB}" == "true" ]]; then
+                    DB_STATUS="fenced (default_transaction_read_only=on)"
+                  else
+                    DB_STATUS="warning (psql timeout/unreachable)"
+                  fi
+                else
+                  DB_STATUS="warning (could not open temp Azure FW rule)"
+                fi
+              fi
+            else
+              DB_STATUS="unreachable (Azure PG not found)"
+            fi
+          fi
+
+          {
+            echo "aks_status=${AKS_STATUS}"
+            echo "db_status=${DB_STATUS}"
+            echo "azure_pg_name=${AZ_PG_NAME}"
+            echo "fw_created=${FW_CREATED}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Azure Fencing — AKS: ${AKS_STATUS} | DB: ${DB_STATUS}"
+
+      # ------------------------------------------------------------------------
+      # Stage 2 & 3 (failover): Promote AWS RDS & Sync 3 Table Sequences
+      # ------------------------------------------------------------------------
+      - name: Stage 2 & 3 — Promote AWS RDS & Sync Sequences
+        id: promote_aws
+        if: env.ACTION == 'failover'
+        shell: bash
+        run: |
+          set -euo pipefail
+          AWS_RDS_HOST="$(aws rds describe-db-instances \
+            --region "${AWS_REGION}" \
+            --db-instance-identifier "${RDS_ID}" \
+            --query "DBInstances[0].Endpoint.Address" \
+            --output text)"
+          if [[ -z "${AWS_RDS_HOST}" || "${AWS_RDS_HOST}" == "None" ]]; then
+            echo "ERROR: Could not resolve AWS RDS endpoint for '${RDS_ID}'." >&2
+            exit 1
+          fi
+
+          AWS_CONN="host=${AWS_RDS_HOST} port=5432 dbname=${DB_NAME} user=${DB_USER} sslmode=require"
+          SUB_ENABLED="$(psql "${AWS_CONN}" -tAc "SELECT coalesce((SELECT subenabled::text FROM pg_subscription WHERE subname = 'medcloud_sub' LIMIT 1), 'missing');" | tr -d '[:space:]')"
+
+          if [[ "${DRY_RUN}" == "true" ]]; then
+            PROMO_STATUS="dry-run (medcloud_sub=${SUB_ENABLED} on ${AWS_RDS_HOST})"
+            SEQ_STATUS="dry-run (would sync doctors, patients, appointments sequences)"
+          else
+            if [[ "${SUB_ENABLED}" == "t" ]]; then
+              psql "${AWS_CONN}" -v ON_ERROR_STOP=1 -c "ALTER SUBSCRIPTION medcloud_sub DISABLE;" >/dev/null
+              PROMO_STATUS="promoted (medcloud_sub disabled)"
+            elif [[ "${SUB_ENABLED}" == "f" ]]; then
+              PROMO_STATUS="already promoted (medcloud_sub already disabled)"
+            else
+              PROMO_STATUS="standalone (no medcloud_sub found)"
+            fi
+
+            SEQ_RESULTS=()
+            for tbl in doctors patients appointments; do
+              TBL_EXISTS="$(psql "${AWS_CONN}" -tAc "SELECT to_regclass('public.${tbl}') IS NOT NULL;" | tr -d '[:space:]')"
+              if [[ "${TBL_EXISTS}" == "t" ]]; then
+                NEXT_VAL="$(psql "${AWS_CONN}" -v ON_ERROR_STOP=1 -tAc \
+                  "SELECT CASE WHEN pg_get_serial_sequence('public.${tbl}', 'id') IS NOT NULL
+                    THEN setval(pg_get_serial_sequence('public.${tbl}', 'id'), COALESCE((SELECT MAX(id) FROM public.${tbl}), 0) + 1, false)::text
+                    ELSE 'no-seq' END;" | tr -d '[:space:]')"
+                SEQ_RESULTS+=("${tbl}=${NEXT_VAL}")
+              else
+                SEQ_RESULTS+=("${tbl}=missing")
+              fi
+            done
+            SEQ_STATUS="${SEQ_RESULTS[*]}"
+          fi
+
+          {
+            echo "rds_host=${AWS_RDS_HOST}"
+            echo "promo_status=${PROMO_STATUS}"
+            echo "seq_status=${SEQ_STATUS}"
+          } >> "$GITHUB_OUTPUT"
+          echo "AWS RDS — ${PROMO_STATUS} | Sequences: ${SEQ_STATUS}"
+
+      # ------------------------------------------------------------------------
+      # Stage 4 (failover): Scale EKS to 2 Replicas & Discover AWS LB Endpoint
+      # ------------------------------------------------------------------------
+      - name: Stage 4 — Scale AWS EKS & Discover LoadBalancer Endpoint
+        id: scale_aws
+        if: env.ACTION == 'failover'
+        shell: bash
+        run: |
+          set -euo pipefail
+          aws eks update-kubeconfig --region "${AWS_REGION}" --name "${EKS_CLUSTER}" >/dev/null
+
+          if [[ "${DRY_RUN}" == "true" ]]; then
+            SCALE_STATUS="dry-run (would scale medcloud-api & medcloud-web to 2)"
+          else
+            kubectl -n "${K8S_NS}" scale deployment medcloud-api medcloud-web --replicas=2
+            kubectl -n "${K8S_NS}" rollout status deployment/medcloud-api --timeout=75s
+            kubectl -n "${K8S_NS}" rollout status deployment/medcloud-web --timeout=75s
+            SCALE_STATUS="scaled to 2 replicas & rolled out"
+          fi
+
+          TARGET_ENDPOINT="${DNS_TARGET_OVERRIDE}"
+          if [[ -z "${TARGET_ENDPOINT}" ]]; then
+            discover_endpoint() {
+              local ns="$1" explicit="$2" ep=""
+              if [[ -n "${explicit}" ]]; then
+                ep="$(kubectl -n "${ns}" get ingress "${explicit}" -o jsonpath='{.status.loadBalancer.ingress[0].hostname}{.status.loadBalancer.ingress[0].ip}' 2>/dev/null || true)"
+                if [[ -z "${ep}" ]]; then
+                  ep="$(kubectl -n "${ns}" get svc "${explicit}" -o jsonpath='{.status.loadBalancer.ingress[0].hostname}{.status.loadBalancer.ingress[0].ip}' 2>/dev/null || true)"
+                fi
+                printf '%s' "${ep}"
+                return
+              fi
+              ep="$( (kubectl -n "${ns}" get ingress -o json 2>/dev/null || echo '{"items":[]}') | jq -r '[.items[].status.loadBalancer.ingress[]? | (.hostname // .ip // empty)] | map(select(length > 0)) | .[0] // empty')"
+              if [[ -n "${ep}" ]]; then printf '%s' "${ep}"; return; fi
+              for svc_name in medcloud-web medcloud-api; do
+                ep="$(kubectl -n "${ns}" get svc "${svc_name}" -o jsonpath='{.status.loadBalancer.ingress[0].hostname}{.status.loadBalancer.ingress[0].ip}' 2>/dev/null || true)"
+                if [[ -n "${ep}" ]]; then printf '%s' "${ep}"; return; fi
+              done
+              ep="$( (kubectl -n "${ns}" get svc -o json 2>/dev/null || echo '{"items":[]}') | jq -r '[.items[] | select(.spec.type == "LoadBalancer") | .status.loadBalancer.ingress[]? | (.hostname // .ip // empty)] | map(select(length > 0)) | .[0] // empty')"
+              printf '%s' "${ep}"
+            }
+            TARGET_ENDPOINT="$(discover_endpoint "${K8S_NS}" "${K8S_ENDPOINT_NAME}" | tr -d '[:space:]' | sed 's/\.$//')"
+          fi
+
+          if [[ -z "${TARGET_ENDPOINT}" ]]; then
+            if [[ "${DRY_RUN}" == "true" ]]; then
+              TARGET_ENDPOINT="UNRESOLVED (no LoadBalancer Ingress/Service found in namespace '${K8S_NS}')"
+            else
+              echo "ERROR: Could not auto-discover EKS LoadBalancer IP/hostname in namespace '${K8S_NS}'. Deploy medcloud-app or set dns_target_override." >&2
+              exit 1
+            fi
+          fi
+
+          {
+            echo "scale_status=${SCALE_STATUS}"
+            echo "target_endpoint=${TARGET_ENDPOINT}"
+          } >> "$GITHUB_OUTPUT"
+          echo "EKS — ${SCALE_STATUS} | Endpoint: ${TARGET_ENDPOINT}"
+
+      # ------------------------------------------------------------------------
+      # Primary Path (sync-primary / failback): Prepare Azure & Discover AKS LB
+      # ------------------------------------------------------------------------
+      - name: Restore Azure Primary & Discover AKS LoadBalancer Endpoint
+        id: prepare_azure
+        if: env.ACTION == 'sync-primary' || env.ACTION == 'failback'
+        shell: bash
+        env:
+          FW_RULE_NAME: ${{ steps.init.outputs.fw_rule_name }}
+        run: |
+          set -euo pipefail
+          az aks get-credentials --resource-group "${AZURE_RG}" --name "${AKS_CLUSTER}" --overwrite-existing >/dev/null
+
+          DB_STATUS="n/a (sync-primary)"
+          AKS_STATUS="unchanged (sync-primary)"
+          AZ_PG_NAME=""
+          FW_CREATED="false"
+
+          if [[ "${ACTION}" == "failback" ]]; then
+            # Re-enable writes on Azure PG and advance sequences before shifting traffic
+            AZ_PG_JSON="$(az postgres flexible-server list --resource-group "${AZURE_RG}" -o json)"
+            AZ_PG_NAME="$(jq -r '.[0].name // empty' <<< "${AZ_PG_JSON}")"
+            AZ_PG_HOST="$(jq -r '.[0].fullyQualifiedDomainName // empty' <<< "${AZ_PG_JSON}")"
+            if [[ -z "${AZ_PG_NAME}" || -z "${AZ_PG_HOST}" ]]; then
+              echo "ERROR: Could not discover Azure PostgreSQL server in '${AZURE_RG}'." >&2
+              exit 1
+            fi
+
+            if [[ "${DRY_RUN}" == "true" ]]; then
+              DB_STATUS="dry-run (would set ${AZ_PG_HOST} read-write & sync 3 sequences)"
+              AKS_STATUS="dry-run (would scale AKS medcloud-api & medcloud-web to 2)"
+            else
+              RUNNER_IP="$(curl -fsS --max-time 10 https://checkip.amazonaws.com | tr -d '[:space:]')"
+              az postgres flexible-server firewall-rule create \
+                --resource-group "${AZURE_RG}" \
+                --server-name "${AZ_PG_NAME}" \
+                --name "${FW_RULE_NAME}" \
+                --start-ip-address "${RUNNER_IP}" \
+                --end-ip-address "${RUNNER_IP}" >/dev/null
+              FW_CREATED="true"
+
+              AZ_CONN="host=${AZ_PG_HOST} port=5432 dbname=${DB_NAME} user=${DB_USER} sslmode=require"
+              CONNECTED="false"
+              for _ in 1 2 3 4; do
+                if psql "${AZ_CONN}" -tAc "SELECT 1;" >/dev/null 2>&1; then
+                  CONNECTED="true"
+                  break
+                fi
+                sleep 4
+              done
+              if [[ "${CONNECTED}" != "true" ]]; then
+                echo "ERROR: Could not connect to Azure PostgreSQL '${AZ_PG_HOST}'." >&2
+                exit 1
+              fi
+
+              psql "${AZ_CONN}" -v ON_ERROR_STOP=1 -v db_name="${DB_NAME}" \
+                <<< 'ALTER DATABASE :"db_name" SET default_transaction_read_only = off;' >/dev/null
+
+              SEQ_RESULTS=()
+              for tbl in doctors patients appointments; do
+                TBL_EXISTS="$(psql "${AZ_CONN}" -tAc "SELECT to_regclass('public.${tbl}') IS NOT NULL;" | tr -d '[:space:]')"
+                if [[ "${TBL_EXISTS}" == "t" ]]; then
+                  NEXT_VAL="$(psql "${AZ_CONN}" -v ON_ERROR_STOP=1 -tAc \
+                    "SELECT CASE WHEN pg_get_serial_sequence('public.${tbl}', 'id') IS NOT NULL
+                      THEN setval(pg_get_serial_sequence('public.${tbl}', 'id'), COALESCE((SELECT MAX(id) FROM public.${tbl}), 0) + 1, false)::text
+                      ELSE 'no-seq' END;" | tr -d '[:space:]')"
+                  SEQ_RESULTS+=("${tbl}=${NEXT_VAL}")
+                else
+                  SEQ_RESULTS+=("${tbl}=missing")
+                fi
+              done
+              DB_STATUS="read-write restored | seq: ${SEQ_RESULTS[*]}"
+
+              kubectl -n "${K8S_NS}" scale deployment medcloud-api medcloud-web --replicas=2
+              kubectl -n "${K8S_NS}" rollout status deployment/medcloud-api --timeout=90s
+              kubectl -n "${K8S_NS}" rollout status deployment/medcloud-web --timeout=90s
+              AKS_STATUS="scaled to 2 replicas & rolled out"
+            fi
+          fi
+
+          TARGET_ENDPOINT="${DNS_TARGET_OVERRIDE}"
+          if [[ -z "${TARGET_ENDPOINT}" ]]; then
+            discover_endpoint() {
+              local ns="$1" explicit="$2" ep=""
+              if [[ -n "${explicit}" ]]; then
+                ep="$(kubectl -n "${ns}" get ingress "${explicit}" -o jsonpath='{.status.loadBalancer.ingress[0].ip}{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null || true)"
+                if [[ -z "${ep}" ]]; then
+                  ep="$(kubectl -n "${ns}" get svc "${explicit}" -o jsonpath='{.status.loadBalancer.ingress[0].ip}{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null || true)"
+                fi
+                printf '%s' "${ep}"
+                return
+              fi
+              ep="$( (kubectl -n "${ns}" get ingress -o json 2>/dev/null || echo '{"items":[]}') | jq -r '[.items[].status.loadBalancer.ingress[]? | (.ip // .hostname // empty)] | map(select(length > 0)) | .[0] // empty')"
+              if [[ -n "${ep}" ]]; then printf '%s' "${ep}"; return; fi
+              for svc_name in medcloud-web medcloud-api; do
+                ep="$(kubectl -n "${ns}" get svc "${svc_name}" -o jsonpath='{.status.loadBalancer.ingress[0].ip}{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null || true)"
+                if [[ -n "${ep}" ]]; then printf '%s' "${ep}"; return; fi
+              done
+              ep="$( (kubectl -n "${ns}" get svc -o json 2>/dev/null || echo '{"items":[]}') | jq -r '[.items[] | select(.spec.type == "LoadBalancer") | .status.loadBalancer.ingress[]? | (.ip // .hostname // empty)] | map(select(length > 0)) | .[0] // empty')"
+              printf '%s' "${ep}"
+            }
+            TARGET_ENDPOINT="$(discover_endpoint "${K8S_NS}" "${K8S_ENDPOINT_NAME}" | tr -d '[:space:]' | sed 's/\.$//')"
+          fi
+
+          if [[ -z "${TARGET_ENDPOINT}" ]]; then
+            if [[ "${DRY_RUN}" == "true" ]]; then
+              TARGET_ENDPOINT="UNRESOLVED (no LoadBalancer Ingress/Service found in namespace '${K8S_NS}')"
+            else
+              echo "ERROR: Could not auto-discover AKS LoadBalancer IP/hostname in namespace '${K8S_NS}'. Deploy medcloud-app or set dns_target_override." >&2
+              exit 1
+            fi
+          fi
+
+          {
+            echo "db_status=${DB_STATUS}"
+            echo "aks_status=${AKS_STATUS}"
+            echo "azure_pg_name=${AZ_PG_NAME}"
+            echo "fw_created=${FW_CREATED}"
+            echo "target_endpoint=${TARGET_ENDPOINT}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Azure Primary — AKS: ${AKS_STATUS} | DB: ${DB_STATUS} | Endpoint: ${TARGET_ENDPOINT}"
+
+      # ------------------------------------------------------------------------
+      # Stage 5 (all actions): Cloudflare API DNS Cutover (A <-> CNAME)
+      # ------------------------------------------------------------------------
+      - name: Stage 5 — Update Cloudflare DNS (A <-> CNAME)
+        id: cf_update
+        shell: bash
+        env:
+          TARGET_ENDPOINT: ${{ env.ACTION == 'failover' && steps.scale_aws.outputs.target_endpoint || steps.prepare_azure.outputs.target_endpoint }}
+          PREV_TYPE: ${{ steps.cf_before.outputs.type }}
+          PREV_CONTENT: ${{ steps.cf_before.outputs.content }}
+          PREV_PROXIED: ${{ steps.cf_before.outputs.proxied }}
+        run: |
+          set -euo pipefail
+          if [[ "${TARGET_ENDPOINT}" == UNRESOLVED* ]]; then
+            echo "dns_status=dry-run (target endpoint unresolved — app not deployed yet)" >> "$GITHUB_OUTPUT"
+            echo "record_type=n/a" >> "$GITHUB_OUTPUT"
+            echo "target_endpoint=${TARGET_ENDPOINT}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ "${TARGET_ENDPOINT}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+            RECORD_TYPE="A"
+          else
+            RECORD_TYPE="CNAME"
+          fi
+
+          if [[ "${CF_PROXIED}" == "true" ]]; then
+            PROXIED_JSON="true"
+            TTL_VAL=1
+          else
+            PROXIED_JSON="false"
+            TTL_VAL=60
+          fi
+
+          if [[ "${DRY_RUN}" == "true" ]]; then
+            DNS_STATUS="dry-run (would PUT ${RECORD_TYPE} ${CF_RECORD_NAME} -> ${TARGET_ENDPOINT}, proxied=${PROXIED_JSON})"
+          elif [[ "${PREV_TYPE}" == "${RECORD_TYPE}" && "${PREV_CONTENT}" == "${TARGET_ENDPOINT}" && "${PREV_PROXIED}" == "${PROXIED_JSON}" ]]; then
+            DNS_STATUS="unchanged (already ${RECORD_TYPE} -> ${TARGET_ENDPOINT}, proxied=${PROXIED_JSON})"
+          else
+            PAYLOAD="$(jq -n \
+              --arg type "${RECORD_TYPE}" \
+              --arg name "${CF_RECORD_NAME}" \
+              --arg content "${TARGET_ENDPOINT}" \
+              --argjson proxied "${PROXIED_JSON}" \
+              --argjson ttl "${TTL_VAL}" \
+              '{type: $type, name: $name, content: $content, proxied: $proxied, ttl: $ttl}')"
+
+            RESP="$(printf 'header = "Authorization: Bearer %s"\n' "${CF_API_TOKEN}" | \
+              curl -sS -X PUT -K - \
+                -H "Content-Type: application/json" \
+                --data "${PAYLOAD}" \
+                "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/dns_records/${CF_RECORD_ID}")"
+
+            if [[ "$(jq -r '.success // false' <<< "${RESP}" 2>/dev/null || echo false)" != "true" ]]; then
+              echo "ERROR: Cloudflare DNS update failed." >&2
+              jq '{success, errors, messages}' <<< "${RESP}" >&2 || printf '%s\n' "${RESP}" >&2
+              exit 1
+            fi
+            DNS_STATUS="updated (${RECORD_TYPE} -> ${TARGET_ENDPOINT}, proxied=${PROXIED_JSON})"
+          fi
+
+          {
+            echo "dns_status=${DNS_STATUS}"
+            echo "record_type=${RECORD_TYPE}"
+            echo "target_endpoint=${TARGET_ENDPOINT}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Cloudflare DNS — ${DNS_STATUS}"
+
+      # ------------------------------------------------------------------------
+      # Failback post-cutover: Scale AWS EKS back to 1 & optional sub re-enable
+      # ------------------------------------------------------------------------
+      - name: Failback Cleanup — Scale AWS EKS to Warm Standby (1)
+        id: failback_aws
+        if: env.ACTION == 'failback'
+        shell: bash
+        run: |
+          set -euo pipefail
+          aws eks update-kubeconfig --region "${AWS_REGION}" --name "${EKS_CLUSTER}" >/dev/null
+          if [[ "${DRY_RUN}" == "true" ]]; then
+            EKS_STATUS="dry-run (would scale EKS medcloud-api & medcloud-web to 1)"
+            SUB_STATUS="dry-run (reenable_replication=${REENABLE_REPLICATION})"
+          else
+            kubectl -n "${K8S_NS}" scale deployment medcloud-api medcloud-web --replicas=1
+            EKS_STATUS="scaled down to standby baseline (1 replica each)"
+
+            if [[ "${REENABLE_REPLICATION}" == "true" ]]; then
+              AWS_RDS_HOST="$(aws rds describe-db-instances \
+                --region "${AWS_REGION}" \
+                --db-instance-identifier "${RDS_ID}" \
+                --query "DBInstances[0].Endpoint.Address" \
+                --output text)"
+              AWS_CONN="host=${AWS_RDS_HOST} port=5432 dbname=${DB_NAME} user=${DB_USER} sslmode=require"
+              psql "${AWS_CONN}" -v ON_ERROR_STOP=1 -c "ALTER SUBSCRIPTION medcloud_sub ENABLE;" >/dev/null
+              SUB_STATUS="re-enabled medcloud_sub on AWS RDS"
+            else
+              SUB_STATUS="kept disabled (verify delta resync, then run db-replication.yml configure/verify)"
+            fi
+          fi
+          {
+            echo "eks_status=${EKS_STATUS}"
+            echo "sub_status=${SUB_STATUS}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Failback AWS — EKS: ${EKS_STATUS} | Replication: ${SUB_STATUS}"
+
+      # ------------------------------------------------------------------------
+      # Health Verification & RTO Calculation
+      # ------------------------------------------------------------------------
+      - name: Verify Live Endpoint & Calculate RTO
+        id: verify
+        shell: bash
+        env:
+          START_EPOCH: ${{ steps.init.outputs.start_epoch }}
+        run: |
+          set -euo pipefail
+          EXPECTED_CLOUD="azure"
+          if [[ "${ACTION}" == "failover" ]]; then
+            EXPECTED_CLOUD="aws"
+          fi
+
+          HEALTH_STATUS="skipped (dry_run=true)"
+          SERVED_BY="n/a"
+          HTTP_CODE="n/a"
+
+          if [[ "${DRY_RUN}" != "true" ]]; then
+            VERIFIED="false"
+            for attempt in $(seq 1 10); do
+              HDR_FILE="$(mktemp)"
+              HTTP_CODE="$(curl -sS -m 5 -D "${HDR_FILE}" -o /dev/null -w '%{http_code}' "https://${CF_RECORD_NAME}/healthz" || echo "000")"
+              SERVED_BY="$(grep -i '^x-served-by:' "${HDR_FILE}" | tail -n 1 | cut -d':' -f2- | tr -d '\r' | xargs || true)"
+              rm -f "${HDR_FILE}"
+
+              echo "Probe [${attempt}/10]: https://${CF_RECORD_NAME}/healthz -> HTTP ${HTTP_CODE} (X-Served-By: ${SERVED_BY:-none})"
+              if [[ "${HTTP_CODE}" == "200" ]]; then
+                if [[ -z "${SERVED_BY}" || "${SERVED_BY,,}" == *"${EXPECTED_CLOUD}"* ]]; then
+                  VERIFIED="true"
+                  break
+                fi
+              fi
+              sleep 3
+            done
+
+            if [[ "${VERIFIED}" == "true" ]]; then
+              HEALTH_STATUS="✅ HTTP 200 (X-Served-By: ${SERVED_BY:-not-set})"
+            else
+              HEALTH_STATUS="⚠️ HTTP ${HTTP_CODE} (X-Served-By: ${SERVED_BY:-none}; expected '${EXPECTED_CLOUD}')"
+            fi
+          fi
+
+          END_EPOCH="$(date -u +%s)"
+          RTO_SECONDS=$((END_EPOCH - START_EPOCH))
+
+          {
+            echo "health_status=${HEALTH_STATUS}"
+            echo "rto_seconds=${RTO_SECONDS}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Verification: ${HEALTH_STATUS} | Measured elapsed time: ${RTO_SECONDS}s"
+
+      - name: Write DR Execution Summary
+        if: always()
+        shell: bash
+        env:
+          START_ISO: ${{ steps.init.outputs.start_iso }}
+          RTO_SECONDS: ${{ steps.verify.outputs.rto_seconds }}
+          HEALTH_STATUS: ${{ steps.verify.outputs.health_status }}
+          PREV_DNS: "${{ steps.cf_before.outputs.type }} ${{ steps.cf_before.outputs.content }} (proxied=${{ steps.cf_before.outputs.proxied }})"
+          DNS_STATUS: ${{ steps.cf_update.outputs.dns_status }}
+          FENCE_AKS: ${{ steps.fence_azure.outputs.aks_status }}
+          FENCE_DB: ${{ steps.fence_azure.outputs.db_status }}
+          PROMO_STATUS: ${{ steps.promote_aws.outputs.promo_status }}
+          SEQ_STATUS: ${{ steps.promote_aws.outputs.seq_status }}
+          SCALE_AWS: ${{ steps.scale_aws.outputs.scale_status }}
+          PREP_AZ_AKS: ${{ steps.prepare_azure.outputs.aks_status }}
+          PREP_AZ_DB: ${{ steps.prepare_azure.outputs.db_status }}
+          FB_EKS: ${{ steps.failback_aws.outputs.eks_status }}
+          FB_SUB: ${{ steps.failback_aws.outputs.sub_status }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### MedCloud DR Execution Summary (\`${ACTION}\`)"
+            echo "- **Triggered by:** \`${GITHUB_EVENT_NAME}\` at \`${START_ISO}\` (dry-run: \`${DRY_RUN}\`)"
+            echo "- **DNS Record:** \`${CF_RECORD_NAME}\` (previous: \`${PREV_DNS}\`)"
+            echo ""
+            if [[ "${ACTION}" == "failover" && "${DRY_RUN}" != "true" && -n "${RTO_SECONDS:-}" ]]; then
+              if (( RTO_SECONDS < 90 )); then
+                echo "> [!TIP]"
+                echo "> 🟢 **SLA Met — Measured RTO: \`${RTO_SECONDS}s\` (< 90s target)**"
+              else
+                echo "> [!WARNING]"
+                echo "> 🟡 **SLA Exceeded — Measured RTO: \`${RTO_SECONDS}s\` (>= 90s target)**"
+              fi
+              echo ""
+            fi
+
+            echo "| Stage | Result |"
+            echo "| :--- | :--- |"
+            if [[ "${ACTION}" == "failover" ]]; then
+              echo "| 1. Azure Fencing (AKS) | ${FENCE_AKS:-n/a} |"
+              echo "| 1. Azure Fencing (DB) | ${FENCE_DB:-n/a} |"
+              echo "| 2. AWS RDS Promotion | ${PROMO_STATUS:-n/a} |"
+              echo "| 3. AWS Sequence Sync | \`${SEQ_STATUS:-n/a}\` |"
+              echo "| 4. AWS EKS Scale-Out | ${SCALE_AWS:-n/a} |"
+            else
+              echo "| Azure AKS | ${PREP_AZ_AKS:-n/a} |"
+              echo "| Azure PostgreSQL | ${PREP_AZ_DB:-n/a} |"
+              if [[ "${ACTION}" == "failback" ]]; then
+                echo "| AWS EKS Standby | ${FB_EKS:-n/a} |"
+                echo "| AWS Replication | ${FB_SUB:-n/a} |"
+              fi
+            fi
+            echo "| 5. Cloudflare DNS Cutover | ${DNS_STATUS:-n/a} |"
+            echo "| 6. Live Health Check | ${HEALTH_STATUS:-n/a} |"
+            echo "| Elapsed Time | \`${RTO_SECONDS:-n/a}s\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove temporary Azure firewall rule
+        if: always() && (steps.fence_azure.outputs.fw_created == 'true' || steps.prepare_azure.outputs.fw_created == 'true')
+        shell: bash
+        env:
+          AZ_PG_NAME: ${{ steps.fence_azure.outputs.azure_pg_name || steps.prepare_azure.outputs.azure_pg_name }}
+          FW_RULE_NAME: ${{ steps.init.outputs.fw_rule_name }}
+        run: |
+          az postgres flexible-server firewall-rule delete \
+            --resource-group "${AZURE_RG}" \
+            --server-name "${AZ_PG_NAME}" \
+            --name "${FW_RULE_NAME}" \
+            --yes >/dev/null || true
