@@ -1,14 +1,26 @@
+# MedCloud — Multi-Cloud Active-Passive Infrastructure
+
+Infrastructure as Code (OpenTofu), passwordless OIDC CI/CD pipelines, cross-cloud PostgreSQL 16 logical replication, automated Disaster Recovery failover, and FinOps guardrails for the **MedCloud** clinical booking platform.
+
+- **Primary (Active):** Microsoft Azure — `spaincentral` (Madrid)
+- **Secondary (Warm Standby):** Amazon Web Services — `eu-south-2` (Aragón)
+- **Global DNS & Edge TLS:** Cloudflare Free DNS (`app.med-dr.cloud`, `ADR-005`)
+- **Application Repo:** [`immune-medcloud/medcloud-app`](https://github.com/immune-medcloud/medcloud-app)
+
+---
+
 ## Architecture Overview
 
 ### Conceptual Architecture (High-Level Flow)
 
 ```text
-                       +---------------------------------------+
-                       |      Global DNS / Health Routing      |
-                       |   (Route 53 Failover / Cloudflare)    |
-                       +-------------------+-------------------+
+                       +----------------------------------------+
+                       |   Cloudflare Global DNS & Edge TLS     |
+                       |   app.med-dr.cloud (proxied, A/CNAME)  |
+                       |   Universal SSL + API Failover Cutover |
+                       +-------------------+--------------------+
                                            |
-                    Health Probe (/healthz)| 10s Interval
+                   Health Probe (/healthz) | X-Served-By header
                    +-----------------------+-----------------------+
                    | PRIMARY (ACTIVE)                              | SECONDARY (WARM STANDBY)
                    v                                               v
@@ -16,55 +28,57 @@
 |        AZURE (spaincentral)          |       |          AWS (eu-south-2)             |
 |                                      |       |                                       |
 |  +--------------------------------+  |       |  +--------------------------------+   |
-|  |      AKS Cluster (1 Node)      |  |       |  |      EKS Cluster (1 Node)      |   |
-|  |   MedCloud FastAPI + Web UI    |  |       |  |   MedCloud FastAPI + Web UI    |   |
+|  |   AKS Cluster (1 Node, 1.37)   |  |       |  |   EKS Cluster (1 Node, 1.37)   |   |
+|  |   medcloud-api + medcloud-web  |  |       |  |   medcloud-api + medcloud-web  |   |
+|  |   ACR (Basic, AcrPull RBAC)    |  |       |  |   ECR (IMMUTABLE SHA, multi)   |   |
 |  +---------------+----------------+  |       |  +---------------+----------------+   |
-|                  | Read/Write        |       |                  | Read (Write on DR) |
+|                  | Read/Write        |       |                  | Standby -> R/W     |
 |                  v                   |       |                  v                    |
 |  +--------------------------------+  |       |  +--------------------------------+   |
-|  | Azure PostgreSQL Flexible Srv  |==+=======+=>|   Amazon RDS for PostgreSQL    |   |
-|  |    PUBLICATION: medcloud_pub   |  | Async |  |    SUBSCRIPTION: medcloud_sub  |   |
-|  +--------------------------------+  |  WAL  |  +--------------------------------+   |
-+--------------------------------------+ (TLS) +---------------------------------------+
+|  | Azure PostgreSQL 16 Flexible   |==+=======+=>|   Amazon RDS PostgreSQL 16     |   |
+|  |   PUBLICATION: medcloud_pub    |  | Async |  |   SUBSCRIPTION: medcloud_sub   |   |
+|  |  doctors,patients,appointments |  |  WAL  |  |   RPO < 1s | RTO < 90s         |   |
+|  +--------------------------------+  | (TLS) +---------------------------------------+
++--------------------------------------+       +---------------------------------------+
 ```
 
 ### Detailed Deployment & FinOps Architecture (Exact Resources & SKUs)
 
-> **Note for Draw.io & FinOps Modeling:** Only the components shown inside the boxes below are provisioned by OpenTofu or implicitly created by AKS/EKS. Services intentionally excluded to optimize monthly burn are listed under **Excluded by Design** below.
+> **Note for Architecture Diagrams & FinOps Modeling:** Only the components shown inside the boxes below are provisioned by OpenTofu or implicitly created by AKS/EKS and `medcloud-app`. Services intentionally excluded to optimize monthly burn are listed under **Excluded by Design**.
 
 ```text
                                 +--------------------------------------------------+
-                                |           Global DNS / Health Routing            |
-                                |     Route 53 Failover Record / Cloudflare DNS    |
-                                |      Active Health Probe: GET /healthz (10s)     |
+                                |     Cloudflare Global DNS & Edge TLS (ADR-005)   |
+                                |     app.med-dr.cloud (proxied: true, A <-> CNAME)|
+                                |     Universal SSL (Free) | API Cutover (~1-5s)   |
                                 +------------------------+-------------------------+
                                                          |
                          +-------------------------------+--------------------------------+
-                         |    Primary (Active: :443)     |  Secondary (Standby: :443)     |
+                         |  Primary (A -> Azure LB :80)  |  Standby (CNAME -> AWS NLB :80)|
                          v                                                                v
 +--------------------------------------------------+            +--------------------------------------------------+
 | AZURE PRIMARY (ACTIVE) — Region: spaincentral    |            | AWS SECONDARY (WARM STANDBY) — eu-south-2        |
-| Resource Group: rg-medcloud-azure-primary        |            | Account: MedCloud (+medcloud) | RTO < 90s        |
+| Resource Group: rg-medcloud-azure-primary        |            | Account: MedCloud | Target RTO < 90s             |
 |                                                  |            |                                                  |
 |  +--------------------------------------------+  |            |  +--------------------------------------------+  |
 |  | VNet: vnet-medcloud-primary (10.10.0.0/16) |  |            |  | VPC: vpc-medcloud-secondary (10.20.0.0/16) |  |
-|  | Subnet: snet-aks (10.10.1.0/24)            |  |            |  | 2 Public Subnets (2 AZs) | No NAT Gateway  |  |
+|  | Subnet: snet-aks (10.10.1.0/24)            |  |            |  | 2 Public Subnets (2 AZs) | 0 NAT Gateways  |  |
 |  |  +--------------------------------------+  |  |            |  |  +--------------------------------------+  |  |
-|  |  | Azure Standard Load Balancer         |  |  |            |  |  | AWS Network / App Load Balancer      |  |  |
-|  |  | + 1x Static Standard Public IP       |  |  |            |  |  | + Public Endpoint (K8s Ingress/SVC)  |  |  |
-|  |  | (Implicit in MC_* managed RG)        |  |  |            |  |  | (Provisioned via K8s Service)        |  |  |
+|  |  | Azure Standard Load Balancer         |  |  |            |  |  | AWS Internet-Facing NLB              |  |  |
+|  |  | Service/medcloud-web (LoadBalancer)  |  |  |            |  |  | Service/medcloud-web (LoadBalancer)  |  |  |
+|  |  | Health probe: /livez (Static IPv4)   |  |  |            |  |  | Health probe: /livez (*.elb DNS)     |  |  |
 |  |  +--------------------------------------+  |  |            |  |  +--------------------------------------+  |  |
 |  |                     |                      |  |            |  |                      |                     |  |
 |  |                     v                      |  |            |  |                      v                     |  |
 |  |  +--------------------------------------+  |  |            |  |  +--------------------------------------+  |  |
 |  |  | AKS Cluster: aks-medcloud-primary    |  |  |            |  |  | EKS Cluster: eks-medcloud-secondary  |  |  |
-|  |  | - Control Plane: Free Tier ($0/hr)   |  |  |            |  |  | - Control Plane: $0.10/hr (~$73/mo)  |  |  |
-|  |  | - Node: 1x Standard_B2s (2vCPU/4GB)  |  |  |            |  |  | - Node: 1x t4g.small ARM (2vCPU/2GB) |  |  |
+|  |  | - Control Plane: Free Tier ($0/hr)   |  |  |            |  |  | - Control Plane: Standard ($0.10/hr) |  |  |
+|  |  | - K8s: 1.37 | 1x Standard_B2s amd64  |  |  |            |  |  | - K8s: 1.37 | 1x t4g.small ARM64     |  |  |
 |  |  | - OS Disk: Managed SSD (~128 GB)     |  |  |            |  |  | - Storage: 20 GB gp3 EBS Volume      |  |  |
-|  |  | - Network: Azure CNI                 |  |  |            |  |  | - Pods: MedCloud FastAPI + Web UI    |  |  |
-|  |  | - Pods: MedCloud FastAPI + Web UI    |  |  |            |  |  |   (0-1 idle -> 2 replicas on DR)     |  |  |
-|  |  | - Secrets/Auth: Native K8s Secret    |  |  |            |  |  | - Secrets/Auth: Native K8s Secret    |  |  |
-|  |  |   (No Key Vault / No Keycloak)       |  |  |            |  |  |   (No Secrets Mgr / No Keycloak)     |  |  |
+|  |  | - Pods: medcloud-api & medcloud-web  |  |  |            |  |  | - Pods: medcloud-api & medcloud-web  |  |  |
+|  |  |   (2 replicas, SEED_DATA=true)       |  |  |            |  |  |   (1 standby -> 2 on DR, SEED=false) |  |  |
+|  |  | - Pulls: ACR Basic via AcrPull RBAC  |  |  |            |  |  | - Pulls: ECR (IMMUTABLE, multi-arch) |  |  |
+|  |  | - Secrets: Native K8s Secret only    |  |  |            |  |  | - Secrets: Native K8s Secret only    |  |  |
 |  |  +--------------------------------------+  |  |            |  |  +--------------------------------------+  |  |
 |  +--------------------------------------------+  |            |  +--------------------------------------------+  |
 |                        |                         |            |                         |                        |
@@ -72,150 +86,124 @@
 |  +--------------------------------------------+  |            |  +--------------------------------------------+  |
 |  | Azure PostgreSQL 16 Flexible Server        |  |            |  | Amazon RDS for PostgreSQL 16               |  |
 |  | - Host: psql-medcloud-<suffix>             |  |            |  | - Host: rds-medcloud-secondary             |  |
-|  | - SKU: B_Standard_B1ms (1 vCPU, 2 GB)      |  |            |  | - SKU: db.t4g.micro Single-AZ (2vCPU/1GB)  |  |
+|  | - SKU: GP_Standard_D2ds_v5 (var.pg_sku_name|  |            |  | - SKU: db.t4g.micro Single-AZ (2vCPU/1GB)  |  |
 |  | - Storage: 32 GB Managed Disk              |  |WAL TLS:5432|  | - Storage: 20 GB gp3 SSD                   |  |
 |  | - Config: wal_level = logical              +==+============+=>| - Config: rds.logical_replication = 1      |  |
 |  | - Role: PUBLICATION medcloud_pub (R/W)     |  |  RPO < 1s  |  | - Role: SUBSCRIPTION medcloud_sub          |  |
-|  | - Access: Public + FW Rules (TLS :5432)    |  |            |  |   (Read-Only Standby -> R/W on DR)         |  |
-|  |   (No Private Endpoint / No Private DNS)   |  |            |  | - Access: Public + SG Rules (TLS :5432)    |  |
+|  |   Tables: doctors, patients, appointments  |  |            |  |   (Standby -> R/W + seq sync on DR)        |  |
+|  | - Access: Public + FW Rules (TLS :5432)    |  |            |  | - Access: Public + SG Rules (TLS :5432)    |  |
 |  +--------------------------------------------+  |            |  +--------------------------------------------+  |
 |                                                  |            |                                                  |
 |  +--------------------------------------------+  |            |  +--------------------------------------------+  |
-|  | Out-of-Band State & Identity ($0-$0.02/mo) |  |            |  | Out-of-Band State & Identity ($0-$0.02/mo) |  |
-|  | - RG: rg-medcloud-tfstate                  |  |            |  | - S3: medcloud-tfstate-* (AES-GCM state)   |  |
-|  | - Storage: stmedcloudtf* (AES-GCM state)   |  |            |  | - Identity: IAM OIDC Role (GitHub Actions) |  |
-|  | - Identity: Entra ID App + OIDC Federation |  |            |  |   (Passwordless CI/CD — Zero Static Keys)  |  |
+|  | Container Registry & Out-of-Band State     |  |            |  | Container Registry & Out-of-Band State     |  |
+|  | - ACR: acrmedcloud<suffix> (Basic, ADR-006)|  |            |  | - ECR: medcloud-api & medcloud-web (30 img)|  |
+|  | - RG/SA: rg-medcloud-tfstate/stmedcloudtf* |  |            |  | - S3: medcloud-tfstate-* (AES-GCM state)   |  |
+|  | - Identity: Entra ID OIDC (immutable IDs)  |  |            |  | - Identity: IAM OIDC Role (immutable IDs)  |  |
 |  +--------------------------------------------+  |            |  +--------------------------------------------+  |
 +--------------------------------------------------+            +--------------------------------------------------+
 ```
 
-#### Excluded by Design (Do Not Add to Draw.io or FinOps Cost Sheets)
+> **Azure PostgreSQL SKU note:** `spaincentral` experienced capacity exhaustion (`RegionalAllocationFailed`) on burstable SKUs (`B_Standard_B1ms` / `B_Standard_B2s`), so `terraform/azure/variables.tf` defaults `var.pg_sku_name` to `GP_Standard_D2ds_v5` (overrideable via variable).
+
+#### Excluded by Design (FinOps Discipline — `ADR-004`)
 - **No Azure Key Vault / No AWS Secrets Manager:** Database credentials are stored in native **Kubernetes Secrets** (`medcloud-db-secret`) injected via OIDC CI/CD pipelines.
-- **No External Identity Server (Keycloak):** To avoid running an extra stateful pod and database footprint inside a single-node cluster, authentication uses lightweight stateless JWT/session handling inside FastAPI.
+- **No External Identity Server (Keycloak):** Avoids running an extra stateful pod and database footprint inside a single-node cluster.
 - **No Private Endpoints / No Private DNS Zones:** Cross-cloud PostgreSQL replication and pod connections use TLS (`sslmode=require`) over port `5432` restricted by firewall/security group rules.
-- **No AWS NAT Gateway:** EKS standby nodes run in public subnets with security groups, avoiding ~$32/month in fixed NAT Gateway charges.
+- **No AWS NAT Gateway:** EKS standby nodes run in public subnets with security groups (`0` NAT Gateways verified continuously by `infra-status.yml`), avoiding ~$32/month in fixed idle charges.
+- **No Route 53 / Azure Traffic Manager:** Cloudflare Free DNS (`ADR-005`) eliminates cloud-provider DNS coupling and provides $0/month edge TLS + instant proxied cutover.
 
 ### Design Pillars
 
-- **EU Data Sovereignty (GDPR / LOPDGDD):** All clinical data remains pinned to Spanish cloud regions (`spaincentral` in Azure and `eu-south-2` in AWS).
-- **Passwordless CI/CD & Encrypted State:** GitHub Actions authenticates to Azure Entra ID and AWS IAM using short-lived OpenID Connect (OIDC) tokens, and OpenTofu encrypts state and plan files client-side with AES-GCM before storing them remotely.
-- **Warm Standby Economics:** AWS runs a single-node EKS cluster (`t4g.small`) and `db.t4g.micro` RDS instance receiving continuous WAL logical replication ($\text{RPO} < 1\text{s}$), scaling up only upon failover ($\text{RTO} < 90\text{s}$).
+- **EU Data Sovereignty (GDPR / LOPDGDD):** All clinical data remains pinned to Spanish cloud regions (`spaincentral` in Azure and `eu-south-2` in AWS — `ADR-002`).
+- **Passwordless CI/CD & Encrypted State:** GitHub Actions authenticates to Azure Entra ID and AWS IAM using short-lived OIDC tokens scoped to immutable numeric org/repo IDs, and OpenTofu (`>= 1.13.0`) encrypts state and plan files client-side with AES-GCM before storing them remotely (`ADR-001`).
+- **Blast-Radius Isolation:** Per-cloud container registries (`ADR-006`: ACR for AKS, ECR for EKS) and cloud-neutral Cloudflare DNS (`ADR-005`) ensure AWS standby recovery has zero runtime dependency on Azure.
+- **Warm Standby Economics:** AWS runs a single-node ARM64 EKS cluster (`t4g.small`) and `db.t4g.micro` RDS instance receiving continuous WAL logical replication ($\text{RPO} < 1\text{s}$), scaling workloads from `1` → `2` replicas on failover ($\text{RTO} < 90\text{s}$). Between lab sessions (Cost Scenario C), stacks can be torn down with `destroy` and recreated reproducibly.
 
 ---
 
 ## Repository Structure
 
-| Path                                | Description                                                                                                                                                                                                              |
-|:------------------------------------|:-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `.github/workflows/azure-infra.yml` | Manual `workflow_dispatch` pipeline for Azure (`spaincentral`): un-gated `plan`, plus environment-gated (`azure-primary`) `apply` and `destroy`.                                                                         |
-| `.github/workflows/aws-infra.yml`   | Manual `workflow_dispatch` pipeline for AWS (`eu-south-2`): un-gated `plan`, environment-gated (`aws-standby`) `apply`/`destroy`, and automated PostgreSQL replication setup.                                            |
-| `.github/workflows/dr-failover.yml` | Triggered manually or via `repository_dispatch` (`azure-health-alert`): fences Azure primary, promotes AWS RDS (`ALTER SUBSCRIPTION ... DISABLE`), syncs ID sequences, scales EKS pods, and reports measured RTO.        |
-| `scripts/bootstrap.env.example`     | Parameter template for local OIDC, environment approval gates, and remote state initialization.                                                                                                                          |
-| `scripts/bootstrap-azure.sh`        | Idempotently provisions Entra ID App/SP, numeric-ID OIDC federated credentials, `azure-primary` approval environment, Storage Account backend, and GitHub variables/secrets.                                             |
-| `scripts/bootstrap-aws.sh`          | Idempotently activates opt-in AWS region (`eu-south-2` if disabled), provisions IAM OIDC provider, org/repo-ID-scoped role, `aws-standby` approval environment, versioned S3 state bucket, and GitHub variables/secrets. |
-| `scripts/grant-repo-access.sh`      | Creates the `developers` GitHub team and grants Write (`push`) access across all organization repositories.                                                                                                              |
-| `terraform/azure/`                  | OpenTofu stack (`>= 1.13.0`, AES-GCM encrypted state) for Azure Resource Group, VNet, AKS, Container Registry (ACR + AKS `AcrPull`), and PostgreSQL 16 Flexible Server (`wal_level = logical`).                                                                    |
-| `terraform/aws/`                    | OpenTofu stack (`>= 1.13.0`, AES-GCM encrypted state) for AWS VPC, EKS (`t4g.small`), ECR repositories (`medcloud-api`, `medcloud-web`), and RDS PostgreSQL 16 (`rds.logical_replication = 1`).                                                                             |
-| `docs/`                             | Architecture Decision Records (`docs/adr/`), DR operational runbook (`docs/runbooks/`), and Excalidraw architecture source.                                                                                              |
+| Path                                    | Description                                                                                                                                                                                                                                   |
+|:----------------------------------------|:----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `.github/workflows/azure-infra.yml`     | Manual `workflow_dispatch` pipeline for Azure (`spaincentral`): un-gated `plan` (with `plan -destroy` preview, GFM badge summary, 48h encrypted `tfplan` artifact), plus environment-gated (`azure-primary`) `apply` and `destroy`.           |
+| `.github/workflows/aws-infra.yml`       | Manual `workflow_dispatch` pipeline for AWS (`eu-south-2`): un-gated `plan` (same summary/artifact hardening) and environment-gated (`aws-standby`) `apply` and `destroy`.                                                                    |
+| `.github/workflows/db-replication.yml`  | Decoupled PostgreSQL 16 logical replication pipeline (`configure`, `verify`, `reset-legacy`): auto-discovers live Azure PG & AWS RDS endpoints, grants `REPLICATION` on Azure, wires `medcloud_pub` → `medcloud_sub` for the 3 app tables.   |
+| `.github/workflows/dr-failover.yml`     | Automated DR cutover (`workflow_dispatch`: `failover`, `sync-primary`, `failback`, `dry_run`; plus `repository_dispatch: azure-health-alert`): fences Azure, promotes AWS RDS + syncs 3 sequences, scales EKS, flips Cloudflare `A`↔`CNAME`, reports RTO. |
+| `.github/workflows/infra-status.yml`    | Read-only multi-cloud status & FinOps dashboard (`workflow_dispatch`): reports Cloudflare DNS + `/healthz`, AKS/EKS nodes/deployments/LBs, ACR/ECR, PG/RDS replication lag & 3-table row counts, and asserts `0` active AWS NAT Gateways.    |
+| `scripts/bootstrap.env.example`         | Parameter template for local OIDC, environment approval gates (`GH_ENV_REVIEWERS`, `GH_ENV_ALLOW_SELF_APPROVAL`), Cloudflare DNS, and remote state initialization.                                                                            |
+| `scripts/bootstrap-state-passphrase.sh` | Generates (if missing) and stores `STATE_PASSPHRASE` for OpenTofu AES-GCM state encryption (run first; never rotate while remote state exists).                                                                                               |
+| `scripts/bootstrap-azure.sh`            | Drift-aware, idempotent Entra ID OIDC federation, constrained `AcrPull`-only ABAC RBAC, `azure-primary` approval gate, Storage Account backend, and GitHub vars/secrets sync (with `DB_PASSWORD` overwrite guard).                            |
+| `scripts/bootstrap-aws.sh`              | Drift-aware, idempotent opt-in `eu-south-2` activation, IAM OIDC provider/role, `aws-standby` approval gate, versioned/private S3 state bucket, and GitHub vars/secrets sync.                                                                 |
+| `scripts/bootstrap-cloudflare.sh`       | Resolves `CF_RECORD_ID` for `app.med-dr.cloud` (optional `CF_RECORD_TYPE`) and idempotently syncs `CF_ZONE_ID`, `CF_RECORD_ID`, `CF_RECORD_NAME`, and `CF_API_TOKEN` (overwrite-guarded).                                                     |
+| `scripts/grant-repo-access.sh`          | Creates the `developers` GitHub team and grants Write (`push`) access across organization repositories.                                                                                                                                       |
+| `terraform/azure/`                      | OpenTofu stack (`>= 1.13.0`, AES-GCM encrypted state) for Azure RG, VNet, AKS (`1.37`), ACR (`Basic`, `AcrPull`), and PostgreSQL 16 Flexible Server (`wal_level = logical`).                                                                  |
+| `terraform/aws/`                        | OpenTofu stack (`>= 1.13.0`, AES-GCM encrypted state) for AWS VPC (0 NAT Gateways), EKS (`1.37`, `t4g.small` ARM64), ECR (`medcloud-api`/`medcloud-web`, lifecycle `30`), and RDS PostgreSQL 16 (`rds.logical_replication = 1`).                |
+| `docs/`                                 | Architecture Decision Records ([`docs/adr/`](./docs/adr/README.md): `ADR-001`–`ADR-006`) and DR Operational Runbook ([`docs/runbooks/dr-failover-runbook.md`](./docs/runbooks/dr-failover-runbook.md)).                                      |
 
 ---
 
-## Quickstart & Workflow Run Instructions
+## Quickstart & End-to-End Operations
 
-### 1. Bootstrap Cloud OIDC & Remote State (One-Time Setup)
+### 1. Bootstrap Cloud OIDC, Cloudflare DNS & Encrypted Remote State (One-Time Setup)
 
-#### Prerequisites & CLI Authentication
-Before running the bootstrap scripts, authenticate locally with short-lived sessions rather than static access keys:
+Authenticate locally with short-lived CLI sessions:
 - **GitHub CLI (`gh`):** `gh auth login`
 - **Azure CLI (`az`):** `az login`
-- **AWS CLI v2 (`aws`):**
-  - Interactive browser login (simplest, no IAM Identity Center/SSO setup required): `aws login` *(requires a recent AWS CLI v2 build; older distro-packaged builds such as Debian/Ubuntu `apt` typically do not include `login`)*
-  - IAM Identity Center (if configured): `aws sso login --profile <profile>`
-  - Static keys (fallback): `aws configure`
-- **Optional (`jq`):** Enables trust-policy drift diffing in `scripts/bootstrap-aws.sh`.
+- **AWS CLI v2 (`aws`):** `aws login`, `aws sso login --profile <profile>`, or `aws configure`
 
-> **AWS opt-in region note:** `eu-south-2` (Spain) is an opt-in AWS region. `scripts/bootstrap-aws.sh` queries the global STS/Account APIs in `us-east-1`, enables `eu-south-2` if it is disabled, and waits until it becomes ready (typically 1–5 minutes) before creating the S3 state bucket.
-
-#### Run Bootstrap Scripts
-Copy the parameter template, configure your target values (including `DB_PASSWORD`), ensure the dedicated OpenTofu AES-GCM encryption secret `STATE_PASSPHRASE` (minimum 16 characters) is created first, and run the idempotent bootstrap scripts locally:
+Copy `scripts/bootstrap.env.example` to `scripts/bootstrap.env` (gitignored, `chmod 600`), populate your parameters (including optional `GH_ENV_REVIEWERS`, `GH_ENV_ALLOW_SELF_APPROVAL`, and Cloudflare `CF_ZONE_ID` / `CF_API_TOKEN`), and run in order:
 
 ```bash
 cp scripts/bootstrap.env.example scripts/bootstrap.env
-# Edit scripts/bootstrap.env with your target values
+chmod 600 scripts/bootstrap.env
 
-chmod +x scripts/bootstrap-state-passphrase.sh scripts/bootstrap-azure.sh scripts/bootstrap-aws.sh
-./scripts/bootstrap-state-passphrase.sh   # Required once if STATE_PASSPHRASE secret is not set yet
-./scripts/bootstrap-azure.sh
-./scripts/bootstrap-aws.sh
+./scripts/bootstrap-state-passphrase.sh   # 1. Dedicated AES-GCM state encryption passphrase (run first)
+./scripts/bootstrap-azure.sh              # 2. Azure OIDC, AcrPull ABAC RBAC, azure-primary gate, tfstate SA
+./scripts/bootstrap-aws.sh                # 3. AWS eu-south-2 opt-in, IAM OIDC, aws-standby gate, S3 tfstate
+./scripts/bootstrap-cloudflare.sh         # 4. Cloudflare DNS record ID lookup + GitHub vars/secret
 ```
+
+All bootstrap scripts are drift-aware and idempotent (exiting `0` with no prompt when configuration already matches). Existing `DB_PASSWORD` and `CF_API_TOKEN` secrets are preserved by default; rotate explicitly with `FORCE_SYNC_DB_PASSWORD=true` or `FORCE_SYNC_CF_TOKEN=true`.
 
 ### 2. Provision, Inspect & Destroy Cloud Stacks
 
-To prevent unintended cloud spend, infrastructure workflows run **only via manual `workflow_dispatch`** (no automatic execution on `push` or `pull_request`):
+To prevent unintended cloud spend, infrastructure workflows run **only via manual `workflow_dispatch`**:
 
-- **`plan` (No Approval Required):** Runs `tofu fmt -check`, `tofu validate`, and generates an encrypted execution plan immediately.
-- **`apply` / `destroy` (Environment Approval Required):** Pauses at the **`azure-primary`** or **`aws-standby`** GitHub Environment gate until an authorized reviewer approves the deployment in the **Actions** tab.
+- **`plan` (No Approval Required):** Runs `tofu fmt -check`, `tofu validate`, generates an encrypted plan (or `-destroy` plan), prints a color-coded GFM Job Summary, and uploads the encrypted `tfplan` artifact (48h retention).
+- **`apply` / `destroy` (Environment Approval Required):** Pauses at `azure-primary` or `aws-standby` until an authorized reviewer approves in the **Actions** tab.
 
-#### Manual Runs via GitHub Web UI
-1. Navigate to the **Actions** tab in `immune-medcloud/medcloud-infra`.
-2. Select **Azure Primary Infrastructure (OpenTofu)** or **AWS Secondary Infrastructure (OpenTofu)** in the left sidebar.
-3. Click **Run workflow** (top right), choose `plan`, `apply`, or `destroy` from the **action** dropdown, and click **Run workflow**.
-4. For `apply` or `destroy`, open the active run and click **Review deployments → Approve and deploy**.
-
-#### Manual Runs via GitHub CLI (`gh`)
 ```bash
 # Preview changes without modifying resources (no approval pause)
 gh workflow run "Azure Primary Infrastructure (OpenTofu)" --ref main -f action=plan
+gh workflow run "AWS Secondary Infrastructure (OpenTofu)" --ref main -f action=plan
 
-# Provision or update Azure Primary infrastructure (requires environment approval in UI)
+# Provision Azure Primary & AWS Secondary (requires environment approval in UI)
 gh workflow run "Azure Primary Infrastructure (OpenTofu)" --ref main -f action=apply
+gh workflow run "AWS Secondary Infrastructure (OpenTofu)" --ref main -f action=apply
 
-# Tear down Azure Primary workload resources between sessions (preserves encrypted tfstate)
+# Tear down between lab sessions (Cost Scenario C — preserves encrypted tfstate)
 gh workflow run "Azure Primary Infrastructure (OpenTofu)" --ref main -f action=destroy
-
-# Stream live execution logs in the terminal
-gh run watch
+gh workflow run "AWS Secondary Infrastructure (OpenTofu)" --ref main -f action=destroy
 ```
 
-### 3. Retrieve Connection Outputs for `medcloud-app`
+> **AWS EKS local `kubectl` access note:** `bootstrap_cluster_creator_admin_permissions = false` lets OpenTofu explicitly own the `aws_eks_access_entry` for the GitHub Actions OIDC role. By default, GitHub Actions workflows have cluster-admin access; account owners can grant local `kubectl` access to an IAM user/role anytime via `aws eks create-access-entry` + `associate-access-policy`.
 
-After a successful `apply` run:
-1. Open the completed run in **Actions → Summary** to copy the cluster name and database endpoint (`postgres_fqdn` / `aks_cluster_name` for Azure; `rds_endpoint` / `eks_cluster_name` for AWS), and confirm `AZURE_POSTGRES_FQDN` is saved to repository variables before wiring replication.
-2. Configure local `kubectl` access:
+### 3. Deploy `medcloud-app` & Wire Cross-Cloud PostgreSQL Logical Replication
 
-```bash
-# Azure AKS (Primary)
-az aks get-credentials \
-  --resource-group rg-medcloud-azure-primary \
-  --name aks-medcloud-primary \
-  --overwrite-existing
+Because PostgreSQL logical replication does **not** replicate DDL and `medcloud-app` owns the clinical schema (`doctors`, `patients`, `appointments`), follow this exact sequence on a fresh environment:
 
-# AWS EKS (Secondary) — requires an EKS Access Entry for your IAM user/role (see note below)
-aws eks update-kubeconfig \
-  --region eu-south-2 \
-  --name eks-medcloud-secondary
+1. **Provision both clouds** (`azure-infra.yml` + `aws-infra.yml` with `action=apply`).
+2. **Deploy `medcloud-app`** from `immune-medcloud/medcloud-app`:
+   - Run `Deploy AKS (primario)` (`deploy-aks.yml`) — auto-discovers ACR & Azure PG, deploys `medcloud-api` + `medcloud-web` (`SEED_DATA=true`), creates the 3 tables, and provisions the Azure Standard Load Balancer.
+   - Run `Deploy EKS (DRP)` (`deploy-eks.yml`) — auto-discovers EKS, ECR & AWS RDS, deploys multi-arch images (`SEED_DATA=false`), creates the 3 empty tables, and provisions the AWS NLB.
+3. **Wire & verify replication** via **Actions → PostgreSQL Logical Replication (Azure -> AWS)** (`db-replication.yml`):
+   - Run `action=configure`: auto-discovers both DB endpoints, opens a temporary Azure firewall rule (cleaned up via `if: always()`), idempotently grants `REPLICATION` on Azure `pgadmin`, creates `medcloud_pub` (Azure) and `medcloud_sub` (AWS RDS) for `doctors`, `patients`, and `appointments`.
+   - Run `action=verify`: confirms `wal_level = logical` on both sides, `rolreplication = t`, active apply worker PID/LSN, and matching row counts across all 3 tables.
+4. **Point Cloudflare DNS to Azure Primary** (zero manual DNS edits):
+   - Run **Actions → DR Failover: Fence Azure & Promote AWS** (`dr-failover.yml`) with `action=sync-primary` — auto-discovers the live AKS LoadBalancer IP and updates `app.med-dr.cloud` (`A`, `proxied: true`) in Cloudflare.
+   - *(Ensure Cloudflare SSL/TLS encryption mode is set to **Flexible** while `Service/medcloud-web` serves HTTP `:80`, or **Full (strict)** if an Origin CA TLS listener is enabled.)*
 
-kubectl get nodes
-```
+### 4. Execute Disaster Recovery Failover & Check Multi-Cloud Status
 
-> **AWS EKS cluster-admin access note:** `bootstrap_cluster_creator_admin_permissions = false` lets OpenTofu explicitly own the `aws_eks_access_entry` for the GitHub Actions OIDC role (avoiding `ResourceInUseException`), referencing `var.github_actions_role_arn` rather than `aws_caller_identity.current.arn` because OIDC returns an STS `assumed-role` session ARN that EKS rejects. By default, only the GitHub Actions role has `kubectl` cluster-admin access; account owners retain full AWS control-plane access to grant local `kubectl` access to an IAM user or role later via EKS Access Entries.
-
-### 4. Cross-Cloud PostgreSQL Logical Replication
-
-When **AWS Secondary Infrastructure (OpenTofu)** runs `apply` after Azure is provisioned, the workflow automatically connects over TLS (`sslmode=require`) to create the `appointments` schema, `medcloud_pub` publication on Azure, and `medcloud_sub` subscription on AWS RDS.
-
-For manual verification or standalone setup:
-
-```sql
--- On Azure PostgreSQL (Primary Publisher)
-CREATE PUBLICATION medcloud_pub FOR TABLE appointments;
-
--- On AWS RDS PostgreSQL (Secondary Subscriber)
-CREATE SUBSCRIPTION medcloud_sub
-CONNECTION 'host=<AZURE_POSTGRES_FQDN> port=5432 dbname=medcloud user=pgadmin password=<DB_PASSWORD> sslmode=require'
-PUBLICATION medcloud_pub;
-```
-
-### 5. Execute Disaster Recovery Failover
-
-Trigger **Actions → DR Failover: Fence Azure & Promote AWS** (`dr-failover.yml`) manually (or via `repository_dispatch` event `azure-health-alert`). The workflow fences Azure primary (scales AKS to `0` replicas and sets Azure PostgreSQL to `default_transaction_read_only = on`), disables `medcloud_sub` on AWS RDS, advances `appointments_id_seq`, scales EKS pods, and outputs the measured RTO in the job summary.
+- **Live Health & FinOps Dashboard:** Run **Actions → Multi-Cloud Infrastructure Status (Read-Only)** (`infra-status.yml`) at any time to inspect Cloudflare DNS, `/healthz`, AKS/EKS nodes & pods, ACR/ECR, PostgreSQL replication lag & 3-table row counts, and verify `0` active AWS NAT Gateways.
+- **Disaster Recovery Failover (`RTO < 90s`):** Run **Actions → DR Failover: Fence Azure & Promote AWS** (`dr-failover.yml`) with `action=failover` (or trigger via `repository_dispatch` event `azure-health-alert`). Use `dry_run=true` to test connectivity without mutations, and `action=failback` to restore Azure primary (see [`docs/runbooks/dr-failover-runbook.md`](./docs/runbooks/dr-failover-runbook.md)).
