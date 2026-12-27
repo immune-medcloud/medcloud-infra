@@ -214,6 +214,8 @@ jobs:
           {
             echo "### AWS Secondary Outputs"
             echo "- **EKS Cluster:** \`$(tofu output -raw eks_cluster_name)\`"
+            echo "- **ECR Repositories:**"
+            tofu output -json ecr_repository_urls | jq -r 'to_entries[] | "  - `\(.key)`: `\(.value)`"'
             echo "- **RDS Endpoint:** \`$(tofu output -raw rds_endpoint)\`"
             echo "- **Database / User:** \`$(tofu output -raw postgres_db_name)\` / \`$(tofu output -raw postgres_admin_user)\`"
             echo ""

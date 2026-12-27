@@ -53,6 +53,12 @@ resource "azurerm_kubernetes_cluster" "aks" {
     vm_size              = var.aks_vm_size
     orchestrator_version = var.aks_kubernetes_version
     vnet_subnet_id       = azurerm_subnet.aks.id
+
+    upgrade_settings {
+      max_surge                     = "10%"
+      drain_timeout_in_minutes      = 0
+      node_soak_duration_in_minutes = 0
+    }
   }
 
   identity {
@@ -108,6 +114,7 @@ resource "azurerm_postgresql_flexible_server_database" "medcloud" {
   collation = "en_US.utf8"
   charset   = "utf8"
 }
+
 # ------------------------------------------------------------------------------
 # Azure Container Registry (medcloud-app images for the primary AKS cluster)
 # See ADR-006: one registry per cloud so each cluster pulls from its own provider.
