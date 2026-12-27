@@ -234,6 +234,17 @@ jobs:
           check_app_schema "${AZ_CONN}" "Azure (publisher)"
           check_app_schema "${AWS_CONN}" "AWS RDS (subscriber)"
 
+          # Azure Flexible Server admin role (azure_pg_admin) can grant REPLICATION
+          # to itself, but rolreplication is false by default. Grant it idempotently
+          # before AWS RDS starts a WAL sender.
+          HAS_REPL="$(psql "${AZ_CONN}" -v ON_ERROR_STOP=1 -v db_user="${DB_USER}" -tA <<< "SELECT rolreplication FROM pg_roles WHERE rolname = :'db_user';" | tr -d '[:space:]')"
+          if [[ "${HAS_REPL}" != "t" ]]; then
+            psql "${AZ_CONN}" -v ON_ERROR_STOP=1 -v db_user="${DB_USER}" <<< 'ALTER ROLE :"db_user" WITH REPLICATION;'
+            echo "Granted REPLICATION privilege to Azure role '${DB_USER}'."
+          else
+            echo "Azure role '${DB_USER}' already has REPLICATION privilege."
+          fi
+
           # Publication with exactly the application tables (idempotent)
           psql "${AZ_CONN}" -v ON_ERROR_STOP=1 <<'SQL'
           DO $$
@@ -254,6 +265,11 @@ jobs:
               echo "Drop and recreate it manually before re-running configure." >&2
               exit 1
             fi
+            SUB_ENABLED="$(psql "${AWS_CONN}" -tAc "SELECT subenabled FROM pg_subscription WHERE subname = 'medcloud_sub';" | tr -d '[:space:]')"
+            if [[ "${SUB_ENABLED}" != "t" ]]; then
+              psql "${AWS_CONN}" -v ON_ERROR_STOP=1 -c "ALTER SUBSCRIPTION medcloud_sub ENABLE;"
+              echo "Re-enabled existing subscription 'medcloud_sub'."
+            fi
             psql "${AWS_CONN}" -v ON_ERROR_STOP=1 -c "ALTER SUBSCRIPTION medcloud_sub REFRESH PUBLICATION;"
             echo "Subscription 'medcloud_sub' already exists and matches '${AZURE_PG_HOST}' — refreshed its table list."
           else
@@ -268,6 +284,9 @@ jobs:
           SQL
             echo "Created logical replication subscription 'medcloud_sub'."
           fi
+
+          # Give the apply worker a moment to register in pg_stat_subscription
+          sleep 2
 
       - name: Reset legacy placeholder schema (one-time)
         if: inputs.action == 'reset-legacy'
@@ -316,6 +335,7 @@ jobs:
           AWS_CONN="host=${AWS_RDS_HOST} port=5432 dbname=${DB_NAME} user=${DB_USER} sslmode=require"
 
           AZ_WAL="$(psql "${AZ_CONN}" -tAc "SHOW wal_level;" | tr -d '[:space:]')"
+          AZ_ROLE_REPL="$(psql "${AZ_CONN}" -v db_user="${DB_USER}" -tA <<< "SELECT rolreplication FROM pg_roles WHERE rolname = :'db_user';" | tr -d '[:space:]')"
           AZ_PUB="$(psql "${AZ_CONN}" -tAc "SELECT count(*) FROM pg_publication WHERE pubname = 'medcloud_pub';" | tr -d '[:space:]')"
           table_rows() {
             local conn="$1" t out=""
@@ -339,6 +359,7 @@ jobs:
           AWS_SUB_LSN="$(psql "${AWS_CONN}" -tAc "SELECT coalesce((SELECT coalesce(latest_end_lsn::text, 'none') FROM pg_stat_subscription WHERE subname = 'medcloud_sub' AND relid IS NULL LIMIT 1), 'n/a');" | tr -d '[:space:]')"
 
           if [[ "${AZ_PUB}" == "1" ]]; then PUB_ICON="✅"; else PUB_ICON="❌"; fi
+          if [[ "${AZ_ROLE_REPL}" == "t" ]]; then REPL_ICON="✅"; else REPL_ICON="❌"; fi
           if [[ "${AWS_SUB}" == "1" && "${AWS_SUB_HOST}" == "${AZURE_PG_HOST}" ]]; then SUB_ICON="✅"; else SUB_ICON="❌"; fi
           if [[ -n "${AWS_SUB_PID}" ]]; then WORKER_ICON="✅ Running (PID ${AWS_SUB_PID}, LSN ${AWS_SUB_LSN})"; else WORKER_ICON="❌ Not running"; fi
           if [[ "${AZ_WAL}" == "logical" && "${AWS_WAL}" == "logical" ]]; then WAL_ICON="✅"; else WAL_ICON="❌"; fi
@@ -349,6 +370,7 @@ jobs:
             echo "| Check | Status | Details |"
             echo "| :--- | :--- | :--- |"
             echo "| \`wal_level\` | ${WAL_ICON} | Azure: \`${AZ_WAL}\` / AWS: \`${AWS_WAL}\` (param group: \`${AWS_PG_APPLY}\`) |"
+            echo "| Azure \`REPLICATION\` role | ${REPL_ICON} | Role \`${DB_USER}\` (\`rolreplication=${AZ_ROLE_REPL}\`) |"
             echo "| Publication (\`medcloud_pub\`) | ${PUB_ICON} | Azure host: \`${AZURE_PG_HOST}\` |"
             echo "| Azure slot (\`medcloud_sub\`) | — | \`${AZ_SLOT_STATUS}\` |"
             echo "| Subscription (\`medcloud_sub\`) | ${SUB_ICON} | AWS host: \`${AWS_RDS_HOST}\` -> target: \`${AWS_SUB_HOST}\` |"
@@ -357,7 +379,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
           if [[ "${ACTION}" == "verify" ]]; then
-            if [[ "${AZ_PUB}" != "1" || "${AWS_SUB}" != "1" || "${AWS_SUB_HOST}" != "${AZURE_PG_HOST}" || -z "${AWS_SUB_PID}" ]]; then
+            if [[ "${AZ_ROLE_REPL}" != "t" || "${AZ_PUB}" != "1" || "${AWS_SUB}" != "1" || "${AWS_SUB_HOST}" != "${AZURE_PG_HOST}" || -z "${AWS_SUB_PID}" ]]; then
               echo "ERROR: Replication verification failed — check Job Summary for details." >&2
               exit 1
             fi

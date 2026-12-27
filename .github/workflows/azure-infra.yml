@@ -221,6 +221,7 @@ jobs:
           {
             echo "### Azure Primary Outputs"
             echo "- **AKS Cluster:** \`$(tofu output -raw aks_cluster_name)\`"
+            echo "- **Container Registry (ACR):** \`$(tofu output -raw acr_login_server)\` (\`$(tofu output -raw acr_name)\`)"
             echo "- **PostgreSQL FQDN:** \`$(tofu output -raw postgres_fqdn)\`"
             echo "- **Database / User:** \`$(tofu output -raw postgres_db_name)\` / \`$(tofu output -raw postgres_admin_user)\`"
             echo ""

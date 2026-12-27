@@ -230,6 +230,7 @@ resource "aws_db_instance" "postgres" {
   skip_final_snapshot    = true
   deletion_protection    = false
 }
+
 # ------------------------------------------------------------------------------
 # 4. ECR Repositories (medcloud-app images for the standby EKS cluster)
 # See ADR-006. force_delete lets the cost-saving destroy/apply cycle (scenario C)
@@ -258,11 +259,11 @@ resource "aws_ecr_lifecycle_policy" "app" {
   policy = jsonencode({
     rules = [{
       rulePriority = 1
-      description  = "Keep the last 10 images"
+      description  = "Keep the last 30 image manifests (covers multi-arch indexes and attestations)"
       selection = {
         tagStatus   = "any"
         countType   = "imageCountMoreThan"
-        countNumber = 10
+        countNumber = 30
       }
       action = { type = "expire" }
     }]
