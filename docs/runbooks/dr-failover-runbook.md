@@ -29,8 +29,14 @@ When triggered, the workflow records `START_EPOCH` (UTC) and executes five deter
 | **1. Split-Brain Fencing**      | Azure (`spaincentral`) | Scales AKS deployments `medcloud-api` and `medcloud-web` (namespace `medcloud`) to `0` replicas and runs `ALTER DATABASE medcloud SET default_transaction_read_only = on;` (best-effort if Azure is unreachable). | Prevents dual-primary writes if Azure recovers mid-cutover.                                  |
 | **2. Database Promotion**       | AWS (`eu-south-2`)     | Connects over TLS (`sslmode=require`) to `rds-medcloud-secondary` and executes `ALTER SUBSCRIPTION medcloud_sub DISABLE;`.                                             | Detaches standby RDS from Azure WAL stream and promotes it to standalone Read/Write primary. |
 | **3. Sequence Sync**            | AWS (`eu-south-2`)     | Runs `setval(pg_get_serial_sequence(t, 'id'), MAX(id) + 1, false)` for each application table: `doctors`, `patients`, `appointments`.                                       | Prevents primary-key (`id`) collisions on new patient bookings after promotion.              |
-| **4. Compute Scale-Out**        | AWS (`eu-south-2`)     | Authenticates to `eks-medcloud-secondary`, scales `deployment/medcloud-api` and `deployment/medcloud-web` to `2` replicas, and waits for `kubectl rollout status`.                                   | Restores full API and Web UI serving capacity in Aragón.                                     |
-| **5. DNS Cutover & RTO Report** | Global DNS / GitHub    | Updates DNS `A` record (`TTL = 60s`) to the AWS Load Balancer endpoint and writes the measured **RTO in seconds** to `$GITHUB_STEP_SUMMARY`.                           | Routes live user traffic to AWS and records audit telemetry.                                 |
+| **4. Compute Scale-Out**        | AWS (`eu-south-2`)     | Authenticates to `eks-medcloud-secondary`, scales `deployment/medcloud-api` and `deployment/medcloud-web` to `2` replicas, waits for `kubectl rollout status`, and auto-discovers the live AWS LoadBalancer hostname. | Restores full API and Web UI serving capacity in Aragón.                                     |
+| **5. DNS Cutover & RTO Report** | Cloudflare DNS / GitHub | Updates `app.med-dr.cloud` via Cloudflare API (`PUT`, switching `A` $\leftrightarrow$ `CNAME` automatically, `proxied: true` for instant edge cutover & free Universal SSL), verifies `GET /healthz` + `X-Served-By`, and writes measured **RTO in seconds** to `$GITHUB_STEP_SUMMARY`. | Routes live user traffic to AWS without manual DNS edits and records SLA telemetry.          |
+
+> **Workflow modes (`dr-failover.yml`):**
+> - `action=failover` (default, also triggered by `repository_dispatch: azure-health-alert`): executes Stages 1–5 end-to-end.
+> - `action=sync-primary`: auto-discovers the live Azure AKS LoadBalancer IP and updates Cloudflare DNS (`A`, `proxied: true`) — zero manual DNS edits after fresh deploys.
+> - `action=failback`: restores Azure primary writes, syncs Azure sequences (`doctors`, `patients`, `appointments`), scales AKS to `2`, flips Cloudflare DNS back to Azure, and scales EKS back down to `1` (optionally re-enabling `medcloud_sub` with `reenable_replication=true`).
+> - `dry_run=true`: inspects live endpoints, DB/K8s state, and Cloudflare DNS without making any mutations.
 
 ---
 
@@ -77,16 +83,14 @@ kubectl -n medcloud rollout status deployment/medcloud-web --timeout=120s
 Once Microsoft Azure (`spaincentral`) service health is confirmed:
 
 1. **Keep AWS Active While Resyncing:** Do not shift user traffic back until Azure PostgreSQL has caught up with all bookings created on AWS during the outage.
-2. **Re-enable Writes & Sync Delta Data on Azure:**
+2. **Re-enable Writes, Sync Delta Data & Advance Azure Sequences:**
    ```bash
    PGSSLMODE=require psql -h "$AZURE_POSTGRES_FQDN" -U pgadmin -d medcloud \
      -c "ALTER DATABASE medcloud SET default_transaction_read_only = off;"
    ```
-   Export delta rows written after the failover timestamp from AWS RDS (`pg_dump --data-only --table=doctors --table=patients --table=appointments`) or temporarily reverse logical replication (`aws_pub` $\rightarrow$ `azure_sub`) until `pg_stat_replication` shows `0 bytes` lag.
-3. **Restore Original Replication Direction:**
-   - Pause writes briefly (`kubectl -n medcloud scale deployment medcloud-api medcloud-web --replicas=0` on EKS).
-   - Drop any temporary reverse subscription on Azure, verify `medcloud_pub` is active on Azure, and run `ALTER SUBSCRIPTION medcloud_sub ENABLE;` on AWS RDS.
-4. **Cut Traffic Back to Azure:**
-   - Scale Azure AKS `medcloud-api` and `medcloud-web` back to `2` replicas and confirm `GET /healthz` returns `HTTP 200`.
-   - Update DNS `A` record back to the Azure Load Balancer IP.
-   - Scale AWS EKS `medcloud-api` and `medcloud-web` back down to the warm-standby baseline (`1` replica each, the HPA minimum).
+   Export delta rows written after the failover timestamp from AWS RDS (`pg_dump --data-only --table=doctors --table=patients --table=appointments`) or temporarily reverse logical replication (`aws_pub` $\rightarrow$ `azure_sub`) until `pg_stat_replication` shows `0 bytes` lag, then advance Azure sequences (`doctors`, `patients`, `appointments`) to `MAX(id) + 1` so new Azure inserts cannot collide on primary keys.
+3. **Cut Traffic Back to Azure (Automated via `dr-failover.yml`):**
+   - Run **Actions → DR Failover: Fence Azure & Promote AWS** with `action=failback` (set `reenable_replication=true` only after confirming zero un-synced delta rows on AWS).
+   - The workflow restores `default_transaction_read_only = off`, syncs all three Azure table sequences, scales AKS `medcloud-api` and `medcloud-web` to `2`, auto-discovers the live AKS LoadBalancer endpoint, updates Cloudflare DNS (`PUT`, switching `CNAME` $\rightarrow$ `A`, `proxied: true`), verifies `GET /healthz`, and scales AWS EKS back down to warm-standby (`1` replica each).
+4. **Re-verify Ongoing Replication:**
+   - Run `db-replication.yml` (`action=configure` $\rightarrow$ `action=verify`) to confirm `medcloud_pub` $\rightarrow$ `medcloud_sub` is active with a running apply worker and matching row counts.
