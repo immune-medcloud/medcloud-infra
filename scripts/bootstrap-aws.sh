@@ -5,7 +5,9 @@ set -euo pipefail
 # Environment gate, optional opt-in region activation (e.g., eu-south-2), and the
 # versioned/private S3 state bucket for OpenTofu.
 #
-# Usage: ./scripts/bootstrap-aws.sh
+# Usage:
+#   ./scripts/bootstrap-aws.sh
+#   FORCE_SYNC_DB_PASSWORD=true ./scripts/bootstrap-aws.sh   # rotate DB_PASSWORD
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENV_FILE="${SCRIPT_DIR}/bootstrap.env"
@@ -45,9 +47,26 @@ source "$ENV_FILE"
 : "${APP_REPO:?Set APP_REPO in ${ENV_FILE}}"
 : "${AWS_REGION:?Set AWS_REGION in ${ENV_FILE}}"
 : "${AWS_OIDC_ROLE_NAME:?Set AWS_OIDC_ROLE_NAME in ${ENV_FILE}}"
-: "${DB_PASSWORD:?Set DB_PASSWORD in ${ENV_FILE}}"
 
 AWS_ENV_NAME="${AWS_ENV_NAME:-aws-standby}"
+GH_ENV_REVIEWERS="${GH_ENV_REVIEWERS:-}"
+GH_ENV_ALLOW_SELF_APPROVAL="${GH_ENV_ALLOW_SELF_APPROVAL:-true}"
+FORCE_SYNC_DB_PASSWORD="${FORCE_SYNC_DB_PASSWORD:-false}"
+
+case "${GH_ENV_ALLOW_SELF_APPROVAL,,}" in
+  true)
+    PREVENT_SELF_REVIEW="false"
+    SELF_APPROVAL_LABEL="enabled"
+    ;;
+  false)
+    PREVENT_SELF_REVIEW="true"
+    SELF_APPROVAL_LABEL="disabled"
+    ;;
+  *)
+    echo "ERROR: GH_ENV_ALLOW_SELF_APPROVAL must be 'true' or 'false' (got '${GH_ENV_ALLOW_SELF_APPROVAL}')." >&2
+    exit 1
+    ;;
+esac
 
 if ! gh auth status &>/dev/null; then
   echo "ERROR: GitHub CLI is not authenticated. Run 'gh auth login' first."
@@ -93,12 +112,14 @@ AWS_ACCOUNT_ID=$(aws sts get-caller-identity --region us-east-1 --query Account 
 AWS_CALLER_ARN=$(aws sts get-caller-identity --region us-east-1 --query Arn --output text)
 AWS_TFSTATE_BUCKET="medcloud-tfstate-${AWS_ACCOUNT_ID}-${AWS_REGION}"
 OIDC_ARN="arn:aws:iam::${AWS_ACCOUNT_ID}:oidc-provider/token.actions.githubusercontent.com"
+AWS_ROLE_ARN="arn:aws:iam::${AWS_ACCOUNT_ID}:role/${AWS_OIDC_ROLE_NAME}"
 
 GH_ORG_ID=$(gh api "orgs/${GH_ORG}" --jq '.id')
 GH_USER_LOGIN=$(gh api user --jq '.login')
 GH_USER_ID=$(gh api user --jq '.id')
 INFRA_REPO_ID=$(gh api "repos/${GH_ORG}/${INFRA_REPO}" --jq '.id')
 APP_REPO_ID=$(gh api "repos/${GH_ORG}/${APP_REPO}" --jq '.id')
+REPOS=("$INFRA_REPO" "$APP_REPO")
 
 # Check opt-in status for target AWS region (global Account API hosted in us-east-1)
 if REGION_OPT_STATUS=$(aws account get-region-opt-status \
@@ -173,7 +194,6 @@ EOF
 
 # Check IAM Role, trust policy drift & managed policy attachment
 if aws iam get-role --region us-east-1 --role-name "${AWS_OIDC_ROLE_NAME}" &>/dev/null; then
-  ROLE_EXISTS="true"
   if command -v jq &>/dev/null; then
     EXPECTED_NORM=$(jq -cS '.Statement[0].Condition.StringEquals["token.actions.githubusercontent.com:sub"] |= sort' <<< "${TRUST_POLICY}")
     EXISTING_TRUST_RAW=$(aws iam get-role --region us-east-1 --role-name "${AWS_OIDC_ROLE_NAME}" \
@@ -209,36 +229,204 @@ if aws iam get-role --region us-east-1 --role-name "${AWS_OIDC_ROLE_NAME}" &>/de
     PLAN_POLICY="[CREATE] Attach Managed Policy 'AdministratorAccess'"
   fi
 else
-  ROLE_EXISTS="false"
   ROLE_ACTION="CREATE"
   POLICY_ATTACHED="false"
   PLAN_ROLE="[CREATE] IAM Role '${AWS_OIDC_ROLE_NAME}' (scoped to exact org/repo IDs)"
   PLAN_POLICY="[CREATE] Attach Managed Policy 'AdministratorAccess'"
 fi
 
-# Check GitHub Environment for Approval Gate
-ENV_EXISTS=$(gh api "repos/${GH_ORG}/${INFRA_REPO}/environments/${AWS_ENV_NAME}" --jq '.name' 2>/dev/null || true)
-if [[ -z "$ENV_EXISTS" ]]; then
-  PLAN_GH_ENV="[CREATE] GitHub Environment '${AWS_ENV_NAME}' (reviewer: ${GH_USER_LOGIN}, self-approval: enabled)"
-else
-  PLAN_GH_ENV="[UPDATE] GitHub Environment '${AWS_ENV_NAME}' (reviewer: ${GH_USER_LOGIN}, self-approval: enabled)"
+# Resolve GitHub Environment reviewers: signed-in user + optional GH_ENV_REVIEWERS (deduped, max 6)
+declare -A SEEN_REVIEWER_IDS=()
+declare -a REVIEWER_IDS=()
+declare -a REVIEWER_LOGINS=()
+
+SEEN_REVIEWER_IDS["$GH_USER_ID"]=1
+REVIEWER_IDS+=("$GH_USER_ID")
+REVIEWER_LOGINS+=("$GH_USER_LOGIN")
+
+if [[ -n "${GH_ENV_REVIEWERS}" ]]; then
+  IFS=',' read -r -a EXTRA_REVIEWERS <<< "${GH_ENV_REVIEWERS}"
+  for raw_login in "${EXTRA_REVIEWERS[@]}"; do
+    login="${raw_login#"${raw_login%%[![:space:]]*}"}"
+    login="${login%"${login##*[![:space:]]}"}"
+    [[ -z "$login" ]] && continue
+    if [[ ! "$login" =~ ^[A-Za-z0-9-]+$ ]]; then
+      echo "ERROR: Invalid GitHub username '${login}' in GH_ENV_REVIEWERS." >&2
+      exit 1
+    fi
+    if [[ "${login,,}" == "${GH_USER_LOGIN,,}" ]]; then
+      continue
+    fi
+    if ! uid=$(gh api "users/${login}" --jq '.id' 2>/dev/null) || [[ -z "$uid" ]]; then
+      echo "ERROR: Could not resolve GitHub user '${login}' from GH_ENV_REVIEWERS." >&2
+      exit 1
+    fi
+    if [[ -z "${SEEN_REVIEWER_IDS[$uid]:-}" ]]; then
+      SEEN_REVIEWER_IDS["$uid"]=1
+      REVIEWER_IDS+=("$uid")
+      REVIEWER_LOGINS+=("$login")
+    fi
+  done
 fi
 
-# Check S3 State Bucket (defer query if region is not enabled yet)
+if [[ "${#REVIEWER_IDS[@]}" -gt 6 ]]; then
+  echo "ERROR: GitHub Environments support at most 6 reviewers (resolved ${#REVIEWER_IDS[@]})." >&2
+  exit 1
+fi
+
+mapfile -t SORTED_REVIEWER_IDS < <(printf '%s\n' "${REVIEWER_IDS[@]}" | sort -n)
+EXPECTED_REVIEWER_IDS_JSON="[$(IFS=,; echo "${SORTED_REVIEWER_IDS[*]}")]"
+REVIEWERS_JSON="["
+for i in "${!SORTED_REVIEWER_IDS[@]}"; do
+  if [[ "$i" -gt 0 ]]; then
+    REVIEWERS_JSON+=","
+  fi
+  REVIEWERS_JSON+="{\"type\":\"User\",\"id\":${SORTED_REVIEWER_IDS[$i]}}"
+done
+REVIEWERS_JSON+="]"
+REVIEWERS_DISPLAY=$(printf '%s, ' "${REVIEWER_LOGINS[@]}")
+REVIEWERS_DISPLAY="${REVIEWERS_DISPLAY%, }"
+
+# Check GitHub Environment protection rules for Approval Gate
+if ENV_CHECK=$(gh api "repos/${GH_ORG}/${INFRA_REPO}/environments/${AWS_ENV_NAME}" \
+  --jq "
+    (.protection_rules // []) as \$rules |
+    ([\$rules[] | select(.type == \"wait_timer\") | .wait_timer][0] // 0) as \$wt |
+    ([\$rules[] | select(.type == \"required_reviewers\")][0]) as \$rr |
+    (\$rr.reviewers // []) as \$rev |
+    if (\$wt == 0)
+       and (\$rr != null)
+       and ((\$rr.prevent_self_review // false) == ${PREVENT_SELF_REVIEW})
+       and (([\$rev[] | select(.type != \"User\")] | length) == 0)
+       and (([\$rev[].reviewer.id] | sort) == ${EXPECTED_REVIEWER_IDS_JSON})
+    then \"MATCH\" else \"DRIFT\" end
+  " 2>/dev/null); then
+  :
+else
+  ENV_CHECK="MISSING"
+fi
+
+case "$ENV_CHECK" in
+  MISSING) PLAN_GH_ENV="[CREATE] GitHub Environment '${AWS_ENV_NAME}' (reviewers: ${REVIEWERS_DISPLAY}; self-approval: ${SELF_APPROVAL_LABEL})" ;;
+  DRIFT)   PLAN_GH_ENV="[UPDATE] GitHub Environment '${AWS_ENV_NAME}' (reviewers: ${REVIEWERS_DISPLAY}; self-approval: ${SELF_APPROVAL_LABEL})" ;;
+  MATCH)   PLAN_GH_ENV="[EXISTS] GitHub Environment '${AWS_ENV_NAME}' (reviewers: ${REVIEWERS_DISPLAY}; self-approval: ${SELF_APPROVAL_LABEL})" ;;
+  *)       ENV_CHECK="DRIFT"
+           PLAN_GH_ENV="[UPDATE] GitHub Environment '${AWS_ENV_NAME}' (reviewers: ${REVIEWERS_DISPLAY}; self-approval: ${SELF_APPROVAL_LABEL})" ;;
+esac
+
+# Check S3 State Bucket, versioning & public access block (defer query if region is not enabled yet)
+BUCKET_VERSIONING_OK="false"
+BUCKET_PAB_OK="false"
 if [[ "${REGION_ACTION}" == "ENABLE" || "${REGION_ACTION}" == "WAIT" ]]; then
   BUCKET_EXISTS="false"
   PLAN_BUCKET="[CREATE] S3 State Bucket '${AWS_TFSTATE_BUCKET}' (checked/created after '${AWS_REGION}' is enabled)"
 elif aws s3api head-bucket --bucket "${AWS_TFSTATE_BUCKET}" --region "${AWS_REGION}" 2>/dev/null; then
   BUCKET_EXISTS="true"
-  PLAN_BUCKET="[EXISTS] S3 State Bucket '${AWS_TFSTATE_BUCKET}' (verify versioning & public access block)"
+  VER_STATUS=$(aws s3api get-bucket-versioning \
+    --bucket "${AWS_TFSTATE_BUCKET}" \
+    --region "${AWS_REGION}" \
+    --query "Status" --output text 2>/dev/null || true)
+  if [[ "${VER_STATUS}" == "Enabled" ]]; then
+    BUCKET_VERSIONING_OK="true"
+  fi
+
+  PAB_RAW=$(aws s3api get-public-access-block \
+    --bucket "${AWS_TFSTATE_BUCKET}" \
+    --region "${AWS_REGION}" \
+    --query "PublicAccessBlockConfiguration.[BlockPublicAcls,IgnorePublicAcls,BlockPublicPolicy,RestrictPublicBuckets]" \
+    --output text 2>/dev/null || true)
+  PAB_NORM=$(printf '%s' "${PAB_RAW}" | tr '\t\r\n' '   ' | tr '[:upper:]' '[:lower:]' | tr -s ' ' | sed 's/^ //;s/ $//')
+  if [[ "${PAB_NORM}" == "true true true true" ]]; then
+    BUCKET_PAB_OK="true"
+  fi
+
+  if [[ "${BUCKET_VERSIONING_OK}" == "true" && "${BUCKET_PAB_OK}" == "true" ]]; then
+    PLAN_BUCKET="[EXISTS] S3 State Bucket '${AWS_TFSTATE_BUCKET}' (versioned, public access blocked)"
+  else
+    PLAN_BUCKET="[UPDATE] S3 State Bucket '${AWS_TFSTATE_BUCKET}' (enforce versioning/public access block)"
+  fi
 else
   BUCKET_EXISTS="false"
   PLAN_BUCKET="[CREATE] S3 State Bucket '${AWS_TFSTATE_BUCKET}' (versioned, private)"
 fi
 
+# Check GitHub Actions Variables & DB_PASSWORD Secret
+declare -A GH_VAR_ACTIONS=()
+declare -A DB_PW_ACTIONS=()
+declare -a PLAN_GH_SYNC_LINES=()
+
+check_gh_var() {
+  local repo="$1"
+  local var_name="$2"
+  local expected_val="$3"
+  local current_val
+  if current_val=$(gh variable get "$var_name" --repo "${GH_ORG}/${repo}" 2>/dev/null); then
+    if [[ "$current_val" != "$expected_val" ]]; then
+      GH_VAR_ACTIONS["${repo}:${var_name}"]="UPDATE"
+      PLAN_GH_SYNC_LINES+=("[UPDATE] Variable '${var_name}' in ${repo} (value drift)")
+    else
+      GH_VAR_ACTIONS["${repo}:${var_name}"]="SKIP"
+      PLAN_GH_SYNC_LINES+=("[EXISTS] Variable '${var_name}' in ${repo} (matches)")
+    fi
+  else
+    GH_VAR_ACTIONS["${repo}:${var_name}"]="CREATE"
+    PLAN_GH_SYNC_LINES+=("[CREATE] Variable '${var_name}' in ${repo}")
+  fi
+}
+
+for REPO in "${REPOS[@]}"; do
+  check_gh_var "$REPO" "AWS_ROLE_ARN" "$AWS_ROLE_ARN"
+  check_gh_var "$REPO" "AWS_REGION" "$AWS_REGION"
+done
+check_gh_var "$INFRA_REPO" "AWS_TFSTATE_BUCKET" "$AWS_TFSTATE_BUCKET"
+
+NEED_DB_PW="false"
+for REPO in "${REPOS[@]}"; do
+  REPO_SECRETS=$(gh secret list --repo "${GH_ORG}/${REPO}" --json name --jq '.[].name')
+  if grep -qx "DB_PASSWORD" <<< "$REPO_SECRETS"; then
+    if [[ "$FORCE_SYNC_DB_PASSWORD" == "true" ]]; then
+      DB_PW_ACTIONS["$REPO"]="UPDATE"
+      PLAN_GH_SYNC_LINES+=("[UPDATE] Secret 'DB_PASSWORD' in ${REPO} (FORCE_SYNC_DB_PASSWORD=true)")
+      NEED_DB_PW="true"
+    else
+      DB_PW_ACTIONS["$REPO"]="SKIP"
+      PLAN_GH_SYNC_LINES+=("[EXISTS] Secret 'DB_PASSWORD' in ${REPO} (kept; FORCE_SYNC_DB_PASSWORD=true to rotate)")
+    fi
+  else
+    DB_PW_ACTIONS["$REPO"]="CREATE"
+    PLAN_GH_SYNC_LINES+=("[CREATE] Secret 'DB_PASSWORD' in ${REPO}")
+    NEED_DB_PW="true"
+  fi
+done
+
+if [[ "$NEED_DB_PW" == "true" ]]; then
+  LOWER_PW=$(printf '%s' "${DB_PASSWORD:-}" | tr '[:upper:]' '[:lower:]')
+  if [[ -z "${DB_PASSWORD:-}" || "${#DB_PASSWORD}" -lt 12 || "$LOWER_PW" == *"changeme"* || "$LOWER_PW" == *"replace"* ]]; then
+    echo "ERROR: DB_PASSWORD in ${ENV_FILE} is empty, shorter than 12 chars, or looks like a placeholder." >&2
+    exit 1
+  fi
+fi
+
 # ------------------------------------------------------------------------------
 # 3. Display Target AWS Account & Execution Plan
 # ------------------------------------------------------------------------------
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+  GREEN=$'\033[0;32m'
+  RESET=$'\033[0m'
+else
+  GREEN=''
+  RESET=''
+fi
+
+print_plan_line() {
+  local line="$1"
+  if [[ "$line" == \[EXISTS\]* ]]; then
+    echo "  ${GREEN}✓${RESET} ${line}"
+  else
+    echo "  • ${line}"
+  fi
+}
+
 echo ""
 echo "=================================================================="
 echo " AWS OIDC, Approval Environment & State Bootstrap — Plan"
@@ -250,18 +438,37 @@ echo "  Environment Gate:  ${AWS_ENV_NAME}"
 echo "  GitHub Org:        ${GH_ORG} (ID: ${GH_ORG_ID})"
 echo "------------------------------------------------------------------"
 echo " Planned Resource Actions:"
-echo "  • ${PLAN_REGION}"
-echo "  • ${PLAN_OIDC}"
-echo "  • ${PLAN_ROLE}"
+print_plan_line "${PLAN_REGION}"
+print_plan_line "${PLAN_OIDC}"
+print_plan_line "${PLAN_ROLE}"
 echo "      - ${SUB_INFRA_MAIN}"
 echo "      - ${SUB_INFRA_ENV}"
 echo "      - ${SUB_APP_MAIN}"
-echo "  • ${PLAN_POLICY}"
-echo "  • ${PLAN_GH_ENV}"
-echo "  • ${PLAN_BUCKET}"
-echo "  • ${PLAN_PASSPHRASE}"
-echo "  • [SYNC]   GitHub Actions variables & DB_PASSWORD secret (${INFRA_REPO}, ${APP_REPO})"
+print_plan_line "${PLAN_POLICY}"
+print_plan_line "${PLAN_GH_ENV}"
+print_plan_line "${PLAN_BUCKET}"
+print_plan_line "${PLAN_PASSPHRASE}"
+for LINE in "${PLAN_GH_SYNC_LINES[@]}"; do
+  print_plan_line "${LINE}"
+done
 echo "=================================================================="
+
+ALL_PLAN_LINES=(
+  "$PLAN_REGION" "$PLAN_OIDC" "$PLAN_ROLE" "$PLAN_POLICY"
+  "$PLAN_GH_ENV" "$PLAN_BUCKET" "$PLAN_PASSPHRASE"
+  "${PLAN_GH_SYNC_LINES[@]}"
+)
+CHANGES_NEEDED="false"
+for LINE in "${ALL_PLAN_LINES[@]}"; do
+  if [[ "$LINE" =~ ^\[(CREATE|UPDATE|ENABLE|WAIT)\] ]]; then
+    CHANGES_NEEDED="true"
+  fi
+done
+
+if [[ "$CHANGES_NEEDED" == "false" ]]; then
+  echo "${GREEN}✓${RESET} Configuration matches the desired state — nothing to apply."
+  exit 0
+fi
 
 read -r -p "Apply this plan? [y/N]: " CONFIRM
 if [[ ! "$CONFIRM" =~ ^[Yy]$ ]]; then
@@ -328,21 +535,16 @@ if [[ "$POLICY_ATTACHED" != "true" ]]; then
     --policy-arn "arn:aws:iam::aws:policy/AdministratorAccess"
 fi
 
-AWS_ROLE_ARN="arn:aws:iam::${AWS_ACCOUNT_ID}:role/${AWS_OIDC_ROLE_NAME}"
-
-echo "  → Configuring GitHub Environment '${AWS_ENV_NAME}' with self-approval..."
-gh api --method PUT "repos/${GH_ORG}/${INFRA_REPO}/environments/${AWS_ENV_NAME}" --input - >/dev/null <<EOF
+if [[ "$ENV_CHECK" != "MATCH" ]]; then
+  echo "  → Configuring GitHub Environment '${AWS_ENV_NAME}' (reviewers: ${REVIEWERS_DISPLAY}; self-approval: ${SELF_APPROVAL_LABEL})..."
+  gh api --method PUT "repos/${GH_ORG}/${INFRA_REPO}/environments/${AWS_ENV_NAME}" --input - >/dev/null <<EOF
 {
   "wait_timer": 0,
-  "prevent_self_review": false,
-  "reviewers": [
-    {
-      "type": "User",
-      "id": ${GH_USER_ID}
-    }
-  ]
+  "prevent_self_review": ${PREVENT_SELF_REVIEW},
+  "reviewers": ${REVIEWERS_JSON}
 }
 EOF
+fi
 
 # Re-check S3 bucket right before creation in case region was just enabled
 if [[ "$BUCKET_EXISTS" != "true" ]]; then
@@ -359,31 +561,42 @@ if [[ "$BUCKET_EXISTS" != "true" ]]; then
   fi
 fi
 
-echo "  → Enforcing S3 bucket versioning and public access block..."
-aws s3api put-bucket-versioning \
-  --bucket "${AWS_TFSTATE_BUCKET}" \
-  --region "${AWS_REGION}" \
-  --versioning-configuration Status=Enabled
-
-aws s3api put-public-access-block \
-  --bucket "${AWS_TFSTATE_BUCKET}" \
-  --region "${AWS_REGION}" \
-  --public-access-block-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
-
-echo "  → Syncing GitHub repository variables and secrets..."
-for REPO in "$INFRA_REPO" "$APP_REPO"; do
-  gh variable set AWS_ROLE_ARN --body "${AWS_ROLE_ARN}" --repo "${GH_ORG}/${REPO}"
-  gh variable set AWS_REGION --body "${AWS_REGION}" --repo "${GH_ORG}/${REPO}"
-  printf '%s' "${DB_PASSWORD}" | gh secret set DB_PASSWORD --repo "${GH_ORG}/${REPO}"
-done
-gh variable set AWS_TFSTATE_BUCKET --body "${AWS_TFSTATE_BUCKET}" --repo "${GH_ORG}/${INFRA_REPO}"
-
-if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
-  GREEN=$'\033[0;32m'
-  RESET=$'\033[0m'
-else
-  GREEN=''
-  RESET=''
+if [[ "${BUCKET_VERSIONING_OK}" != "true" ]]; then
+  echo "  → Enforcing S3 bucket versioning..."
+  aws s3api put-bucket-versioning \
+    --bucket "${AWS_TFSTATE_BUCKET}" \
+    --region "${AWS_REGION}" \
+    --versioning-configuration Status=Enabled
 fi
+
+if [[ "${BUCKET_PAB_OK}" != "true" ]]; then
+  echo "  → Enforcing S3 bucket public access block..."
+  aws s3api put-public-access-block \
+    --bucket "${AWS_TFSTATE_BUCKET}" \
+    --region "${AWS_REGION}" \
+    --public-access-block-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+fi
+
+sync_gh_var() {
+  local repo="$1"
+  local var_name="$2"
+  local value="$3"
+  local action="${GH_VAR_ACTIONS["${repo}:${var_name}"]:-CREATE}"
+  if [[ "$action" != "SKIP" ]]; then
+    echo "  → ${action} variable '${var_name}' in ${repo}..."
+    gh variable set "$var_name" --body "$value" --repo "${GH_ORG}/${repo}"
+  fi
+}
+
+echo "  → Checking GitHub repository variables and secrets for changes..."
+for REPO in "${REPOS[@]}"; do
+  sync_gh_var "$REPO" "AWS_ROLE_ARN" "$AWS_ROLE_ARN"
+  sync_gh_var "$REPO" "AWS_REGION" "$AWS_REGION"
+  if [[ "${DB_PW_ACTIONS[$REPO]}" != "SKIP" ]]; then
+    echo "  → ${DB_PW_ACTIONS[$REPO]} secret 'DB_PASSWORD' in ${REPO}..."
+    printf '%s' "${DB_PASSWORD}" | gh secret set DB_PASSWORD --repo "${GH_ORG}/${REPO}"
+  fi
+done
+sync_gh_var "$INFRA_REPO" "AWS_TFSTATE_BUCKET" "$AWS_TFSTATE_BUCKET"
 
 echo "${GREEN}✓${RESET} AWS region, OIDC, approval environment, and S3 state backend are ready."
