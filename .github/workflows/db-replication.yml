@@ -145,24 +145,6 @@ jobs:
           echo "Discovered Azure: ${AZ_PG_HOST} (${AZ_PG_STATE})"
           echo "Discovered AWS:   ${AWS_RDS_HOST} (${AWS_RDS_STATUS}, pg=${AWS_PG_APPLY_STATUS})"
 
-      - name: Add temporary Azure firewall rule for runner
-        id: fw_add
-        shell: bash
-        env:
-          AZ_PG_NAME: ${{ steps.discover.outputs.azure_pg_name }}
-          FW_RULE_NAME: ${{ steps.discover.outputs.fw_rule_name }}
-        run: |
-          set -euo pipefail
-          RUNNER_IP="$(curl -fsS --max-time 10 https://checkip.amazonaws.com | tr -d '[:space:]')"
-          az postgres flexible-server firewall-rule create \
-            --resource-group "${AZURE_RG}" \
-            --server-name "${AZ_PG_NAME}" \
-            --name "${FW_RULE_NAME}" \
-            --start-ip-address "${RUNNER_IP}" \
-            --end-ip-address "${RUNNER_IP}" >/dev/null
-          echo "fw_created=true" >> "$GITHUB_OUTPUT"
-          echo "Added temporary firewall rule '${FW_RULE_NAME}' for runner IP ${RUNNER_IP}."
-
       - name: Ensure psql client is installed
         shell: bash
         run: |
@@ -171,13 +153,32 @@ jobs:
             sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client >/dev/null
           fi
 
-      - name: Wait for Azure PostgreSQL connectivity
+      - name: Ensure Azure PostgreSQL connectivity (direct TLS, temp FW fallback)
+        id: fw_add
         shell: bash
         env:
+          AZ_PG_NAME: ${{ steps.discover.outputs.azure_pg_name }}
           AZURE_PG_HOST: ${{ steps.discover.outputs.azure_pg_host }}
+          FW_RULE_NAME: ${{ steps.discover.outputs.fw_rule_name }}
         run: |
           set -euo pipefail
           AZ_CONN="host=${AZURE_PG_HOST} port=5432 dbname=${DB_NAME} user=${DB_USER} sslmode=require"
+          if psql "${AZ_CONN}" -tAc "SELECT 1;" >/dev/null 2>&1; then
+            echo "fw_created=false" >> "$GITHUB_OUTPUT"
+            echo "Connected directly to Azure PostgreSQL over TLS (no temporary firewall rule needed)."
+            exit 0
+          fi
+
+          RUNNER_IP="$(curl -fsS --max-time 10 https://checkip.amazonaws.com | tr -d '[:space:]')"
+          az postgres flexible-server firewall-rule create \
+            --resource-group "${AZURE_RG}" \
+            --server-name "${AZ_PG_NAME}" \
+            --name "${FW_RULE_NAME}" \
+            --start-ip-address "${RUNNER_IP}" \
+            --end-ip-address "${RUNNER_IP}" >/dev/null
+          echo "fw_created=true" >> "$GITHUB_OUTPUT"
+          echo "Added fallback temporary firewall rule '${FW_RULE_NAME}' for runner IP ${RUNNER_IP}."
+
           for attempt in 1 2 3 4; do
             if psql "${AZ_CONN}" -tAc "SELECT 1;" >/dev/null 2>&1; then
               echo "Connected to Azure PostgreSQL on attempt ${attempt}."
@@ -396,4 +397,4 @@ jobs:
             --resource-group "${AZURE_RG}" \
             --server-name "${AZ_PG_NAME}" \
             --name "${FW_RULE_NAME}" \
-            --yes >/dev/null || true
+            --yes --no-wait >/dev/null || true

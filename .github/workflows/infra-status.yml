@@ -200,46 +200,48 @@ jobs:
               PG_STATUS="✅ ${PG_STATE} (PG ${PG_VER}, \`${PG_SKU}\`)"
 
               if [[ "${PG_STATE}" == "Ready" && -n "${PGPASSWORD:-}" ]]; then
-                RUNNER_IP="$(curl -fsS --max-time 10 https://checkip.amazonaws.com | tr -d '[:space:]' || true)"
-                if [[ -n "${RUNNER_IP}" ]] && az postgres flexible-server firewall-rule create \
-                  --resource-group "${AZURE_RG}" \
-                  --server-name "${PG_NAME}" \
-                  --name "${FW_RULE_NAME}" \
-                  --start-ip-address "${RUNNER_IP}" \
-                  --end-ip-address "${RUNNER_IP}" >/dev/null 2>&1; then
-                  FW_CREATED="true"
-                  AZ_CONN="host=${PG_HOST} port=5432 dbname=${DB_NAME} user=${DB_USER} sslmode=require"
-                  CONNECTED="false"
-                  for _ in 1 2 3 4; do
-                    if psql "${AZ_CONN}" -tAc "SELECT 1;" >/dev/null 2>&1; then
-                      CONNECTED="true"
-                      break
-                    fi
-                    sleep 4
-                  done
-
-                  if [[ "${CONNECTED}" == "true" ]]; then
-                    PG_WAL="$(psql "${AZ_CONN}" -tAc "SHOW wal_level;" | tr -d '[:space:]')"
-                    PG_RO="$(psql "${AZ_CONN}" -tAc "SHOW default_transaction_read_only;" | tr -d '[:space:]')"
-                    PG_REPL_ROLE="$(psql "${AZ_CONN}" -v db_user="${DB_USER}" -tA <<< "SELECT rolreplication FROM pg_roles WHERE rolname = :'db_user';" | tr -d '[:space:]')"
-                    PUB_CNT="$(psql "${AZ_CONN}" -tAc "SELECT count(*) FROM pg_publication WHERE pubname = 'medcloud_pub';" | tr -d '[:space:]')"
-                    if [[ "${PUB_CNT}" == "1" ]]; then PG_PUB="✅ medcloud_pub"; else PG_PUB="❌ missing"; fi
-                    PG_SLOT="$(psql "${AZ_CONN}" -tAc "SELECT coalesce((SELECT CASE WHEN active THEN 'active' ELSE 'inactive' END || ' (lag=' || coalesce(pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)), 'n/a') || ')' FROM pg_replication_slots WHERE slot_name = 'medcloud_sub'), 'missing');")"
-
-                    ROW_PARTS=()
-                    for tbl in doctors patients appointments; do
-                      if [[ "$(psql "${AZ_CONN}" -tAc "SELECT to_regclass('public.${tbl}') IS NOT NULL;" | tr -d '[:space:]')" == "t" ]]; then
-                        ROW_PARTS+=("${tbl}=$(psql "${AZ_CONN}" -tAc "SELECT count(*) FROM public.${tbl};" | tr -d '[:space:]')")
-                      else
-                        ROW_PARTS+=("${tbl}=missing")
-                      fi
-                    done
-                    PG_ROWS="${ROW_PARTS[*]}"
-                  else
-                    PG_WAL="⚠️ psql unreachable"
-                  fi
+                AZ_CONN="host=${PG_HOST} port=5432 dbname=${DB_NAME} user=${DB_USER} sslmode=require"
+                CONNECTED="false"
+                if psql "${AZ_CONN}" -tAc "SELECT 1;" >/dev/null 2>&1; then
+                  CONNECTED="true"
                 else
-                  PG_WAL="⚠️ temp FW rule failed"
+                  RUNNER_IP="$(curl -fsS --max-time 10 https://checkip.amazonaws.com | tr -d '[:space:]' || true)"
+                  if [[ -n "${RUNNER_IP}" ]] && az postgres flexible-server firewall-rule create \
+                    --resource-group "${AZURE_RG}" \
+                    --server-name "${PG_NAME}" \
+                    --name "${FW_RULE_NAME}" \
+                    --start-ip-address "${RUNNER_IP}" \
+                    --end-ip-address "${RUNNER_IP}" >/dev/null 2>&1; then
+                    FW_CREATED="true"
+                    for _ in 1 2 3 4; do
+                      if psql "${AZ_CONN}" -tAc "SELECT 1;" >/dev/null 2>&1; then
+                        CONNECTED="true"
+                        break
+                      fi
+                      sleep 4
+                    done
+                  fi
+                fi
+
+                if [[ "${CONNECTED}" == "true" ]]; then
+                  PG_WAL="$(psql "${AZ_CONN}" -tAc "SHOW wal_level;" | tr -d '[:space:]')"
+                  PG_RO="$(psql "${AZ_CONN}" -tAc "SHOW default_transaction_read_only;" | tr -d '[:space:]')"
+                  PG_REPL_ROLE="$(psql "${AZ_CONN}" -v db_user="${DB_USER}" -tA <<< "SELECT rolreplication FROM pg_roles WHERE rolname = :'db_user';" | tr -d '[:space:]')"
+                  PUB_CNT="$(psql "${AZ_CONN}" -tAc "SELECT count(*) FROM pg_publication WHERE pubname = 'medcloud_pub';" | tr -d '[:space:]')"
+                  if [[ "${PUB_CNT}" == "1" ]]; then PG_PUB="✅ medcloud_pub"; else PG_PUB="❌ missing"; fi
+                  PG_SLOT="$(psql "${AZ_CONN}" -tAc "SELECT coalesce((SELECT CASE WHEN active THEN 'active' ELSE 'inactive' END || ' (lag=' || coalesce(pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)), 'n/a') || ')' FROM pg_replication_slots WHERE slot_name = 'medcloud_sub'), 'missing');")"
+
+                  ROW_PARTS=()
+                  for tbl in doctors patients appointments; do
+                    if [[ "$(psql "${AZ_CONN}" -tAc "SELECT to_regclass('public.${tbl}') IS NOT NULL;" | tr -d '[:space:]')" == "t" ]]; then
+                      ROW_PARTS+=("${tbl}=$(psql "${AZ_CONN}" -tAc "SELECT count(*) FROM public.${tbl};" | tr -d '[:space:]')")
+                    else
+                      ROW_PARTS+=("${tbl}=missing")
+                    fi
+                  done
+                  PG_ROWS="${ROW_PARTS[*]}"
+                else
+                  PG_WAL="⚠️ psql unreachable"
                 fi
               fi
             fi
@@ -563,4 +565,4 @@ jobs:
             --resource-group "${AZURE_RG}" \
             --server-name "${AZ_PG_NAME}" \
             --name "${FW_RULE_NAME}" \
-            --yes >/dev/null || true
+            --yes --no-wait >/dev/null || true

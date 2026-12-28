@@ -210,6 +210,12 @@ resource "aws_db_parameter_group" "postgres16" {
     value        = "1"
     apply_method = "pending-reboot"
   }
+
+  parameter {
+    name         = "rds.force_ssl"
+    value        = "1"
+    apply_method = "immediate"
+  }
 }
 
 resource "aws_db_instance" "postgres" {
@@ -219,6 +225,7 @@ resource "aws_db_instance" "postgres" {
   instance_class         = var.rds_instance_class
   allocated_storage      = 20
   storage_type           = "gp3"
+  storage_encrypted      = true
   db_name                = "medcloud"
   username               = var.db_admin_user
   password               = var.db_password

@@ -261,6 +261,39 @@ jobs:
           fi
           echo "OK: STATE_PASSPHRASE is configured and meets minimum length (>= 16 chars)."
 
+      - name: Cleanup K8s LoadBalancers before destroy (best-effort)
+        shell: bash
+        env:
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          EKS_CLUSTER: eks-medcloud-secondary
+          K8S_NS: medcloud
+        run: |
+          set -euo pipefail
+          STATUS="$(aws eks describe-cluster --region "${AWS_REGION}" --name "${EKS_CLUSTER}" --query 'cluster.status' --output text 2>/dev/null || echo "NOT_FOUND")"
+          if [[ "${STATUS}" != "ACTIVE" ]]; then
+            echo "EKS cluster '${EKS_CLUSTER}' is '${STATUS}' — skipping K8s LoadBalancer cleanup."
+            exit 0
+          fi
+
+          aws eks update-kubeconfig --region "${AWS_REGION}" --name "${EKS_CLUSTER}" >/dev/null
+          if kubectl get namespace "${K8S_NS}" >/dev/null 2>&1; then
+            echo "Deleting Kubernetes namespace '${K8S_NS}' so EKS removes AWS NLB/ENIs before VPC destroy..."
+            kubectl delete namespace "${K8S_NS}" --ignore-not-found --wait=true --timeout=120s || true
+            # Allow AWS NLB ENIs a brief settle window before OpenTofu destroys subnets/VPC
+            for i in $(seq 1 12); do
+              VPC_ID="$(aws eks describe-cluster --region "${AWS_REGION}" --name "${EKS_CLUSTER}" --query 'cluster.resourcesVpcConfig.vpcId' --output text 2>/dev/null || true)"
+              NLB_COUNT="$(aws elbv2 describe-load-balancers --region "${AWS_REGION}" --query "length(LoadBalancers[?VpcId=='${VPC_ID}'])" --output text 2>/dev/null || echo 0)"
+              if [[ "${NLB_COUNT}" == "0" ]]; then
+                echo "All VPC LoadBalancers cleanly removed."
+                break
+              fi
+              echo "Waiting for ${NLB_COUNT} VPC LoadBalancer(s) to finish deleting (${i}/12)..."
+              sleep 5
+            done
+          else
+            echo "Namespace '${K8S_NS}' not found — no K8s LoadBalancers to clean up."
+          fi
+
       - name: OpenTofu Init & Destroy
         run: |
           tofu init \
