@@ -253,7 +253,7 @@ jobs:
               AKS_STATUS="unreachable (AKS API timeout/error)"
             fi
 
-            # 1b. Set Azure PostgreSQL read-only (best-effort)
+            # 1b. Set Azure PostgreSQL read-only (best-effort; try direct TLS first to save ~30s)
             AZ_PG_JSON="$(timeout 15 az postgres flexible-server list --resource-group "${AZURE_RG}" -o json 2>/dev/null || echo '[]')"
             AZ_PG_NAME="$(jq -r '.[0].name // empty' <<< "${AZ_PG_JSON}")"
             AZ_PG_HOST="$(jq -r '.[0].fullyQualifiedDomainName // empty' <<< "${AZ_PG_JSON}")"
@@ -261,31 +261,36 @@ jobs:
               if [[ "${DRY_RUN}" == "true" ]]; then
                 DB_STATUS="dry-run (would set ${AZ_PG_HOST} read-only)"
               else
-                RUNNER_IP="$(curl -fsS --max-time 5 https://checkip.amazonaws.com | tr -d '[:space:]' || true)"
-                if [[ -n "${RUNNER_IP}" ]] && timeout 20 az postgres flexible-server firewall-rule create \
-                  --resource-group "${AZURE_RG}" \
-                  --server-name "${AZ_PG_NAME}" \
-                  --name "${FW_RULE_NAME}" \
-                  --start-ip-address "${RUNNER_IP}" \
-                  --end-ip-address "${RUNNER_IP}" >/dev/null 2>&1; then
-                  FW_CREATED="true"
-                  AZ_CONN="host=${AZ_PG_HOST} port=5432 dbname=${DB_NAME} user=${DB_USER} sslmode=require"
-                  FENCED_DB="false"
-                  for _ in 1 2 3; do
-                    if psql "${AZ_CONN}" -v ON_ERROR_STOP=1 -v db_name="${DB_NAME}" \
-                      <<< 'ALTER DATABASE :"db_name" SET default_transaction_read_only = on;' >/dev/null 2>&1; then
-                      FENCED_DB="true"
-                      break
-                    fi
-                    sleep 2
-                  done
-                  if [[ "${FENCED_DB}" == "true" ]]; then
-                    DB_STATUS="fenced (default_transaction_read_only=on)"
-                  else
-                    DB_STATUS="warning (psql timeout/unreachable)"
-                  fi
+                AZ_CONN="host=${AZ_PG_HOST} port=5432 dbname=${DB_NAME} user=${DB_USER} sslmode=require"
+                FENCED_DB="false"
+                if psql "${AZ_CONN}" -v ON_ERROR_STOP=1 -v db_name="${DB_NAME}" \
+                  <<< 'ALTER DATABASE :"db_name" SET default_transaction_read_only = on;' >/dev/null 2>&1; then
+                  FENCED_DB="true"
                 else
-                  DB_STATUS="warning (could not open temp Azure FW rule)"
+                  # Fallback: open temporary Azure firewall rule if direct TLS was blocked
+                  RUNNER_IP="$(curl -fsS --max-time 5 https://checkip.amazonaws.com | tr -d '[:space:]' || true)"
+                  if [[ -n "${RUNNER_IP}" ]] && timeout 35 az postgres flexible-server firewall-rule create \
+                    --resource-group "${AZURE_RG}" \
+                    --server-name "${AZ_PG_NAME}" \
+                    --name "${FW_RULE_NAME}" \
+                    --start-ip-address "${RUNNER_IP}" \
+                    --end-ip-address "${RUNNER_IP}" >/dev/null 2>&1; then
+                    FW_CREATED="true"
+                    for _ in 1 2 3; do
+                      if psql "${AZ_CONN}" -v ON_ERROR_STOP=1 -v db_name="${DB_NAME}" \
+                        <<< 'ALTER DATABASE :"db_name" SET default_transaction_read_only = on;' >/dev/null 2>&1; then
+                        FENCED_DB="true"
+                        break
+                      fi
+                      sleep 2
+                    done
+                  fi
+                fi
+
+                if [[ "${FENCED_DB}" == "true" ]]; then
+                  DB_STATUS="fenced (default_transaction_read_only=on)"
+                else
+                  DB_STATUS="warning (Azure PG unreachable or FW fallback timed out)"
                 fi
               fi
             else
@@ -321,16 +326,16 @@ jobs:
           fi
 
           AWS_CONN="host=${AWS_RDS_HOST} port=5432 dbname=${DB_NAME} user=${DB_USER} sslmode=require"
-          SUB_ENABLED="$(psql "${AWS_CONN}" -tAc "SELECT coalesce((SELECT subenabled::text FROM pg_subscription WHERE subname = 'medcloud_sub' LIMIT 1), 'missing');" | tr -d '[:space:]')"
+          SUB_STATE="$(psql "${AWS_CONN}" -tAc "SELECT coalesce((SELECT CASE WHEN subenabled THEN 'enabled' ELSE 'disabled' END FROM pg_subscription WHERE subname = 'medcloud_sub' LIMIT 1), 'missing');" | tr -d '[:space:]')"
 
           if [[ "${DRY_RUN}" == "true" ]]; then
-            PROMO_STATUS="dry-run (medcloud_sub=${SUB_ENABLED} on ${AWS_RDS_HOST})"
+            PROMO_STATUS="dry-run (medcloud_sub=${SUB_STATE} on ${AWS_RDS_HOST})"
             SEQ_STATUS="dry-run (would sync doctors, patients, appointments sequences)"
           else
-            if [[ "${SUB_ENABLED}" == "t" ]]; then
+            if [[ "${SUB_STATE}" == "enabled" ]]; then
               psql "${AWS_CONN}" -v ON_ERROR_STOP=1 -c "ALTER SUBSCRIPTION medcloud_sub DISABLE;" >/dev/null
               PROMO_STATUS="promoted (medcloud_sub disabled)"
-            elif [[ "${SUB_ENABLED}" == "f" ]]; then
+            elif [[ "${SUB_STATE}" == "disabled" ]]; then
               PROMO_STATUS="already promoted (medcloud_sub already disabled)"
             else
               PROMO_STATUS="standalone (no medcloud_sub found)"
@@ -450,24 +455,27 @@ jobs:
               DB_STATUS="dry-run (would set ${AZ_PG_HOST} read-write & sync 3 sequences)"
               AKS_STATUS="dry-run (would scale AKS medcloud-api & medcloud-web to 2)"
             else
-              RUNNER_IP="$(curl -fsS --max-time 10 https://checkip.amazonaws.com | tr -d '[:space:]')"
-              az postgres flexible-server firewall-rule create \
-                --resource-group "${AZURE_RG}" \
-                --server-name "${AZ_PG_NAME}" \
-                --name "${FW_RULE_NAME}" \
-                --start-ip-address "${RUNNER_IP}" \
-                --end-ip-address "${RUNNER_IP}" >/dev/null
-              FW_CREATED="true"
-
               AZ_CONN="host=${AZ_PG_HOST} port=5432 dbname=${DB_NAME} user=${DB_USER} sslmode=require"
               CONNECTED="false"
-              for _ in 1 2 3 4; do
-                if psql "${AZ_CONN}" -tAc "SELECT 1;" >/dev/null 2>&1; then
-                  CONNECTED="true"
-                  break
-                fi
-                sleep 4
-              done
+              if psql "${AZ_CONN}" -tAc "SELECT 1;" >/dev/null 2>&1; then
+                CONNECTED="true"
+              else
+                RUNNER_IP="$(curl -fsS --max-time 10 https://checkip.amazonaws.com | tr -d '[:space:]')"
+                az postgres flexible-server firewall-rule create \
+                  --resource-group "${AZURE_RG}" \
+                  --server-name "${AZ_PG_NAME}" \
+                  --name "${FW_RULE_NAME}" \
+                  --start-ip-address "${RUNNER_IP}" \
+                  --end-ip-address "${RUNNER_IP}" >/dev/null
+                FW_CREATED="true"
+                for _ in 1 2 3 4; do
+                  if psql "${AZ_CONN}" -tAc "SELECT 1;" >/dev/null 2>&1; then
+                    CONNECTED="true"
+                    break
+                  fi
+                  sleep 4
+                done
+              fi
               if [[ "${CONNECTED}" != "true" ]]; then
                 echo "ERROR: Could not connect to Azure PostgreSQL '${AZ_PG_HOST}'." >&2
                 exit 1
@@ -667,7 +675,8 @@ jobs:
             VERIFIED="false"
             for attempt in $(seq 1 10); do
               HDR_FILE="$(mktemp)"
-              HTTP_CODE="$(curl -sS -m 5 -D "${HDR_FILE}" -o /dev/null -w '%{http_code}' "https://${CF_RECORD_NAME}/healthz" || echo "000")"
+              HTTP_CODE="$(curl -sS -m 5 -D "${HDR_FILE}" -o /dev/null -w '%{http_code}' "https://${CF_RECORD_NAME}/healthz" 2>/dev/null || true)"
+              HTTP_CODE="${HTTP_CODE:-000}"
               SERVED_BY="$(grep -i '^x-served-by:' "${HDR_FILE}" | tail -n 1 | cut -d':' -f2- | tr -d '\r' | xargs || true)"
               rm -f "${HDR_FILE}"
 
@@ -765,4 +774,4 @@ jobs:
             --resource-group "${AZURE_RG}" \
             --server-name "${AZ_PG_NAME}" \
             --name "${FW_RULE_NAME}" \
-            --yes >/dev/null || true
+            --yes --no-wait >/dev/null || true
